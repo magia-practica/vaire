@@ -81,7 +81,7 @@ These steps build Vairë on your own computer. They take a while the first time,
 
 The program is now at `~/.cargo/bin/vaire`, and the schedule runs it from there. Carry on with [Setting it up](#setting-it-up) below.
 
-Vairë keeps your Granola and Google sign-ins in your desktop's keyring, which means GNOME Keyring or KWallet, through the Secret Service. A machine with no desktop and no keyring, such as a headless server, can't store them, so the sign-in steps won't work there.
+Vairë keeps your Granola and Google sign-ins, and your Anthropic API key if you use one, in your desktop's keyring, which means GNOME Keyring or KWallet, through the Secret Service. A machine with no desktop and no keyring, such as a headless server, can't store them, so the sign-in steps won't work there.
 
 To update later, run the same `cargo install` line again with `--force` on the end, then run `vaire install-schedule` so the schedule points at the new copy.
 
@@ -135,7 +135,7 @@ vaire install-schedule
 
 Vairë works fine with an ordinary folder. A private GitHub repository adds two things. You get a history of every change to your notes, and a copy that lives off your computer, so a lost laptop doesn't take your notes with it.
 
-The easiest way needs no terminal.
+On macOS and Windows the easiest way needs no terminal. (GitHub Desktop isn't available for Linux; there, use the `gh` command below or `git clone`.)
 
 1. Install [GitHub Desktop](https://desktop.github.com) and sign in with your GitHub account.
 2. Choose File, then New repository. Give it a name such as `notes`, pick where it should live on your computer, and click Create repository.
@@ -175,7 +175,7 @@ By default Vairë runs the `claude` command to pick out action items, decisions 
 
 Never paste the key into the settings file. It belongs only in the credential store, and it looks like `sk-ant-...`. To take the key out again, run `vaire auth anthropic --remove`.
 
-You can also set `mode = "off"` to turn extraction off. Your notes are still written, but without the action items, decisions and deadlines, and `vaire doctor` warns you about that on every check.
+You can also set `mode = "off"` to turn extraction off. Your notes are still written, but without the action items, decisions and deadlines, and `vaire doctor` warns you about that each time you run `vaire doctor`.
 
 ## Working with the schedule
 
@@ -251,7 +251,7 @@ The logs only hold counts, IDs and errors, on every system, and never the conten
 
 This one is about macOS. Windows keeps Vairë's sign-ins in Credential Manager and Linux uses your desktop's keyring, and neither should keep asking.
 
-Vairë keeps your Granola and Google sign-ins in the macOS keychain, the same place your Mac keeps saved passwords. When a program reads from the keychain, macOS checks who the program is, and asks you before letting a stranger in. "Always Allow" tells macOS to remember that program.
+Vairë keeps your Granola and Google sign-ins, and your Anthropic API key if you use one, in the macOS keychain, the same place your Mac keeps saved passwords. When a program reads from the keychain, macOS checks who the program is, and asks you before letting a stranger in. "Always Allow" tells macOS to remember that program.
 
 To recognise a program, macOS looks at its signature, a seal the developer puts on the app. The current builds of Vaire.app are signed with a temporary, home-made seal instead of one issued by Apple. That kind of seal only fits the exact build it was made for, so each new version of Vaire.app looks to macOS like a different program, even though it has the same name, and macOS asks again. A copy of `vaire` built somewhere other than your Applications folder also counts as a different program.
 
