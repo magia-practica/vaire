@@ -1,0 +1,65 @@
+name: install-guide
+
+# Runs the README's Windows and Linux install steps on GitHub-hosted runners,
+# so the guides stay true. The install line here points at the code under test
+# (this branch), so it can run before a merge. The README's line has no branch.
+# A dispatch-only workflow can't run before it reaches the default branch,
+# which is why pull_request is a trigger too.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - README.md
+      - Cargo.lock
+      - .github/workflows/install-guide.yml
+
+permissions:
+  contents: read
+
+env:
+  REPO_URL: ${{ github.event.pull_request.head.repo.clone_url || format('https://github.com/{0}', github.repository) }}
+  REPO_BRANCH: ${{ github.head_ref || github.ref_name }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      # The README says `sudo apt install build-essential curl`. A bare container
+      # has no sudo and runs as root, so sudo is dropped here. apt-get update and
+      # ca-certificates are only needed because the container image is bare.
+      - name: Install a C compiler and curl (README step 1)
+        run: |
+          apt-get update
+          apt install -y build-essential curl ca-certificates
+      # The README's rustup one-liner, plus -y to skip the prompt.
+      - name: Install Rust (README step 2)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install Vairë (README step 3)
+        run: cargo install --git "$REPO_URL" --branch "$REPO_BRANCH" --locked
+      - name: Check the version (README step 4)
+        run: vaire --version
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Install Rust (README step 1)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest https://win.rustup.rs/x86_64 -OutFile rustup-init.exe
+            .\rustup-init.exe -y
+            "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding ascii $env:GITHUB_PATH
+          }
+      - name: Install Vairë (README step 3)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          cargo install --git $env:REPO_URL --branch $env:REPO_BRANCH --locked
+      - name: Check the version (README step 4)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          vaire --version
