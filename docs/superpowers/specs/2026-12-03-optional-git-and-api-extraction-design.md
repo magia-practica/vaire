@@ -142,7 +142,7 @@ Three new sections, written for non-developers and run through the humanizer lik
      1. Download `rustup-init.exe` from rustup.rs and run it, accepting the defaults. If it offers to install the Visual Studio C++ build tools, accept. Otherwise install "Build Tools for Visual Studio" with the "Desktop development with C++" workload first. The guide says which.
      2. Open a new PowerShell window.
      3. Run `cargo install --git https://github.com/magia-practica/vaire --locked`.
-     4. Check it with `vaire --version`, or the nearest existing command if there is no `--version`.
+     4. Check it with `vaire --version`. This project adds `--version`, which prints the crate version, because the guides and support requests need it *(call)*.
      5. The program is `%USERPROFILE%\.cargo\bin\vaire.exe`.
    - **Linux:**
      1. Install a C compiler and curl: `sudo apt install build-essential curl` on Debian/Ubuntu, and the `dnf` equivalent on Fedora.
