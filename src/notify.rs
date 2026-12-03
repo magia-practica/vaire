@@ -19,6 +19,7 @@ pub enum Condition {
     GitPull,
     GitPush,
     ExtractionSpawn,
+    ExtractionKey,
     SyncFailed,
 }
 
@@ -31,6 +32,7 @@ impl Condition {
             Condition::GitPull => "git_pull",
             Condition::GitPush => "git_push",
             Condition::ExtractionSpawn => "extraction_spawn",
+            Condition::ExtractionKey => "extraction_key",
             Condition::SyncFailed => "sync_failed",
         }
     }
@@ -43,6 +45,9 @@ impl Condition {
             Condition::GitPull => "git pull of the notes repo failed; see the Vairë log",
             Condition::GitPush => "Notes were not committed or pushed; see the Vairë log",
             Condition::ExtractionSpawn => "Action items skipped: the extraction command could not start",
+            Condition::ExtractionKey => {
+                "Action items skipped: the Anthropic API key is missing or was rejected; run `vaire auth anthropic`"
+            }
             Condition::SyncFailed => "Sync failed: run `vaire doctor` or see the Vairë log",
         }
     }
@@ -74,6 +79,13 @@ pub fn conditions<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Condition
         }
         if l.contains("could not start the extraction command") {
             found.insert(Condition::ExtractionSpawn);
+        }
+        if l.contains("no anthropic api key stored")
+            || l.contains("the credential store is unavailable")
+            || l.contains("anthropic api request failed (http 401)")
+            || l.contains("anthropic api request failed (http 403)")
+        {
+            found.insert(Condition::ExtractionKey);
         }
     }
     found.into_iter().collect()
@@ -240,6 +252,31 @@ mod tests {
         let line = format!("evt1_20261202T180000Z: extraction failed: {}", crate::extract::ExtractError::Spawn);
         assert_eq!(conditions([line.as_str()]), vec![Condition::ExtractionSpawn]);
         assert!(conditions(["evt1: extraction failed: the extraction output was not valid"]).is_empty());
+    }
+
+    #[test]
+    fn extraction_key_problems_are_detected() {
+        for line in [
+            "extraction: no Anthropic API key stored; run `vaire auth anthropic`",
+            "extraction: the credential store is unavailable",
+            "k1: extraction failed: Anthropic API request failed (http 401)",
+            "k1: extraction failed: Anthropic API request failed (http 403)",
+        ] {
+            assert_eq!(conditions([line]), vec![Condition::ExtractionKey], "{line}");
+        }
+        assert!(conditions(["k1: extraction failed: Anthropic API request failed (http 500)"]).is_empty());
+        assert!(Condition::ExtractionKey.text().contains("vaire auth anthropic"));
+        let d = tempfile::tempdir().unwrap();
+        let mut n = 0;
+        let mut send = |_: &str, _: &str| {
+            n += 1;
+            true
+        };
+        let got = notify_due(&[Condition::ExtractionKey], d.path(), t("2026-12-02T10:00:00-08:00"), &mut send);
+        assert_eq!(got, vec![Condition::ExtractionKey]);
+        let got = notify_due(&[Condition::ExtractionKey], d.path(), t("2026-12-02T12:00:00-08:00"), &mut send);
+        assert!(got.is_empty());
+        assert_eq!(n, 1);
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub enum ExtractError {
     Failed(String),
     #[error("extraction command timed out")]
     Timeout,
+    #[error("Anthropic API request failed ({0})")]
+    Api(String),
     #[error("extraction returned invalid output")]
     Invalid,
 }
@@ -125,7 +127,7 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn build_prompt(notes: &BTreeMap<SourceName, String>, cfg: &Config) -> String {
+pub(crate) fn build_prompt(notes: &BTreeMap<SourceName, String>, cfg: &Config) -> String {
     let mut p = String::from(PROMPT);
     if !p.ends_with('\n') {
         p.push('\n');
@@ -305,7 +307,13 @@ fn parse_output(stdout: &str, notes: &BTreeMap<SourceName, String>, cfg: &Config
         return Err(ExtractError::Failed("error result".into()));
     }
     let result = env.result.ok_or(ExtractError::Invalid)?;
-    let raw: RawOut = serde_json::from_str(strip_fence(&result)).map_err(|_| ExtractError::Invalid)?;
+    parse_model_text(&result, notes, cfg)
+}
+
+/// Parses the model's reply text (optionally fenced JSON) into an [`Extraction`], checking that
+/// every cited source is one of `notes`.
+pub fn parse_model_text(text: &str, notes: &BTreeMap<SourceName, String>, cfg: &Config) -> Result<Extraction, ExtractError> {
+    let raw: RawOut = serde_json::from_str(strip_fence(text)).map_err(|_| ExtractError::Invalid)?;
 
     let sources = |names: &[String]| -> Result<Vec<SourceName>, ExtractError> {
         let mut set = BTreeSet::new();

@@ -7,8 +7,8 @@ use std::time::Duration;
 use chrono::Utc;
 
 use crate::calendar::CalendarProvider;
-use crate::config::{CalendarProviderKind, Config};
-use crate::git::Git;
+use crate::config::{CalendarProviderKind, Config, ExtractionMode};
+use crate::git::{Git, RepoKind};
 
 const NET_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -110,15 +110,22 @@ pub fn notes_repo_checks(root: &Path) -> Vec<Check> {
         return vec![Check::fail(NAME, format!("{} is not a directory", root.display()))];
     }
     let git = Git::new(root);
-    if !git.is_repo() {
-        return vec![Check::fail(NAME, format!("{} is not a git repository", root.display()))];
-    }
     let mut out = Vec::new();
-    out.push(if git.has_remote() {
-        Check::ok(NAME, "git repository with a remote")
-    } else {
-        Check::fail(NAME, "git repository has no remote; add one so notes can be pushed")
-    });
+    match git.kind() {
+        RepoKind::NotRepo if git.enclosing_toplevel().is_some() => {
+            out.push(Check::warn(
+                NAME,
+                "inside another git repository; Vairë won't commit there. Use the repository's top folder as notes_repo_path to version your notes",
+            ));
+            return out;
+        }
+        RepoKind::NotRepo => {
+            out.push(Check::ok(NAME, "not a git repository; notes are written but not versioned or backed up by Vairë"));
+            return out;
+        }
+        RepoKind::NoRemote => out.push(Check::warn(NAME, "git repository without a remote; commits locally, add a remote to back up")),
+        RepoKind::Remote => out.push(Check::ok(NAME, "git repository with a remote")),
+    }
     out.push(if git.busy() {
         Check::warn("notes repo busy", "a rebase, merge, cherry-pick or revert is in progress, or paths are unmerged; vaire skips git until it is resolved")
     } else {
@@ -130,6 +137,27 @@ pub fn notes_repo_checks(root: &Path) -> Vec<Check> {
         Check::ok("notes repo stash", "no autostash left behind")
     });
     out
+}
+
+/// The extraction check for the configured mode. `has_key` is the credential-store lookup (its
+/// error text is never shown); `claude` runs the Claude Code CLI check, only in Claude mode.
+pub fn extraction_check(mode: ExtractionMode, has_key: anyhow::Result<bool>, claude: impl FnOnce() -> Check) -> Check {
+    match mode {
+        ExtractionMode::Claude => claude(),
+        ExtractionMode::Api => match has_key {
+            Ok(true) => Check::ok("anthropic api", "Anthropic API key stored"),
+            Ok(false) => Check::fail("anthropic api", "no Anthropic API key stored; run `vaire auth anthropic`"),
+            Err(_) => Check::fail("anthropic api", "credential store unavailable"),
+        },
+        ExtractionMode::Off => Check::warn("extraction", "action items, decisions and deadlines are turned off"),
+    }
+}
+
+/// Claude Meetings pushes through git, so it needs a repository with a remote.
+pub fn claude_meetings_check(enabled: bool, kind: RepoKind) -> Option<Check> {
+    (enabled && kind != RepoKind::Remote).then(|| {
+        Check::fail("claude meetings", "needs a notes folder that is a git repository with a remote; turn it off in the settings or use such a repository")
+    })
 }
 
 async fn timed<T>(f: impl std::future::Future<Output = T>) -> Option<T> {
@@ -225,6 +253,9 @@ pub async fn run(config_path: &Path, emit: &mut dyn FnMut(Check)) {
     for c in notes_repo_checks(&cfg.notes_repo_path) {
         emit(c);
     }
+    if let Some(c) = claude_meetings_check(cfg.sources.claude_meetings.enabled, Git::new(&cfg.notes_repo_path).kind()) {
+        emit(c);
+    }
 
     let needs_google = cfg.sources.gemini.enabled || cfg.calendar.provider == CalendarProviderKind::Google;
     let client_file: Option<PathBuf> = cfg.google.client_file.clone().or_else(crate::auth::google::default_client_file);
@@ -258,8 +289,11 @@ pub async fn run(config_path: &Path, emit: &mut dyn FnMut(Check)) {
 
     let cal_file = client_file.as_deref().filter(|_| google_ready);
     emit(calendar_check(&cfg, cal_file).await);
-    emit(claude_check(&cfg.extraction.runner));
-    if cfg!(target_os = "macos") {
+    let mode = cfg.extraction.mode;
+    // Only Api mode touches the credential store.
+    let has_key = if mode == ExtractionMode::Api { crate::auth::anthropic::has_key() } else { Ok(false) };
+    emit(extraction_check(mode, has_key, || claude_check(&cfg.extraction.runner)));
+    if mode == ExtractionMode::Claude && cfg!(target_os = "macos") {
         let plist = crate::schedule::plist_path().and_then(|p| std::fs::read_to_string(p).ok());
         let job_path = plist.as_deref().and_then(crate::schedule::plist_path_env).unwrap_or_else(|| DEFAULT_JOB_PATH.to_string());
         emit(
@@ -351,25 +385,71 @@ mod tests {
     }
 
     #[test]
-    fn notes_repo_not_a_repo_fails() {
+    fn plain_folder_is_ok() {
         let d = tempfile::tempdir().unwrap();
         let c = notes_repo_checks(d.path());
-        assert_eq!(find(&c, "notes repo").level, Level::Fail);
+        assert_eq!(c.len(), 1, "{c:?}");
+        let n = find(&c, "notes repo");
+        assert_eq!(n.level, Level::Ok);
+        assert_eq!(n.text, "not a git repository; notes are written but not versioned or backed up by Vairë");
         let c = notes_repo_checks(&d.path().join("missing"));
         assert_eq!(find(&c, "notes repo").level, Level::Fail);
     }
 
     #[test]
-    fn notes_repo_needs_a_remote() {
+    fn folder_inside_another_repo_warns() {
+        let r = repo();
+        let nested = r.path().join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        let c = notes_repo_checks(&nested);
+        assert_eq!(c.len(), 1, "{c:?}");
+        let n = find(&c, "notes repo");
+        assert_eq!(n.level, Level::Warn);
+        assert!(n.text.starts_with("inside another git repository"), "{}", n.text);
+    }
+
+    #[test]
+    fn repo_without_remote_warns() {
         let r = repo();
         let c = notes_repo_checks(r.path());
-        assert_eq!(find(&c, "notes repo").level, Level::Fail);
-        assert!(find(&c, "notes repo").text.contains("no remote"));
+        let n = find(&c, "notes repo");
+        assert_eq!(n.level, Level::Warn);
+        assert_eq!(n.text, "git repository without a remote; commits locally, add a remote to back up");
+        assert_eq!(find(&c, "notes repo busy").level, Level::Ok);
+        assert_eq!(find(&c, "notes repo stash").level, Level::Ok);
         git(r.path(), &["remote", "add", "origin", "https://example.invalid/x.git"]);
         let c = notes_repo_checks(r.path());
         assert_eq!(find(&c, "notes repo").level, Level::Ok);
+        assert_eq!(find(&c, "notes repo").text, "git repository with a remote");
         assert_eq!(find(&c, "notes repo busy").level, Level::Ok);
         assert_eq!(find(&c, "notes repo stash").level, Level::Ok);
+    }
+
+    #[test]
+    fn extraction_check_covers_each_mode() {
+        let claude = || Check::ok("claude", "1.0");
+        let c = extraction_check(ExtractionMode::Claude, Ok(false), claude);
+        assert_eq!((c.level, c.name.as_str()), (Level::Ok, "claude"));
+        let boom = || -> Check { panic!("claude closure must not run outside Claude mode") };
+        let c = extraction_check(ExtractionMode::Api, Ok(true), boom);
+        assert_eq!((c.level, c.text.as_str()), (Level::Ok, "Anthropic API key stored"));
+        let c = extraction_check(ExtractionMode::Api, Ok(false), boom);
+        assert_eq!((c.level, c.text.as_str()), (Level::Fail, "no Anthropic API key stored; run `vaire auth anthropic`"));
+        let c = extraction_check(ExtractionMode::Api, Err(anyhow::anyhow!("secret detail")), boom);
+        assert_eq!((c.level, c.text.as_str()), (Level::Fail, "credential store unavailable"));
+        let c = extraction_check(ExtractionMode::Off, Ok(true), boom);
+        assert_eq!((c.level, c.text.as_str()), (Level::Warn, "action items, decisions and deadlines are turned off"));
+    }
+
+    #[test]
+    fn claude_meetings_needs_a_remote() {
+        assert!(claude_meetings_check(false, RepoKind::NotRepo).is_none());
+        assert!(claude_meetings_check(true, RepoKind::Remote).is_none());
+        for kind in [RepoKind::NotRepo, RepoKind::NoRemote] {
+            let c = claude_meetings_check(true, kind).unwrap();
+            assert_eq!(c.level, Level::Fail);
+            assert_eq!(c.text, "needs a notes folder that is a git repository with a remote; turn it off in the settings or use such a repository");
+        }
     }
 
     #[test]

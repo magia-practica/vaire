@@ -13,7 +13,7 @@ owner_emails = []
 # Optional: the short name used in attendance callouts, e.g. "Rodion was not present".
 # Default: the first word of owner_name.
 # owner_display_name = ""
-# The git checkout of your notes repository (it needs a remote to push to).
+# The folder for your notes. It can be a git repository, but doesn't have to be.
 # Paths in this file may start with ~ for your home folder, e.g. "~/src/notes".
 notes_repo_path = ""
 
@@ -49,12 +49,15 @@ enabled = true
 [sources.gemini]
 enabled = true
 
+# Needs the cloud exporter (cloud/claude-meetings.md) and a notes folder that is a git repository with a remote.
 [sources.claude_meetings]
-enabled = true
+enabled = false
 
 # ---- Extraction -----------------------------------------------------------
 [extraction]
-# The command that runs the model (the Claude Code CLI).
+# How action items, decisions and deadlines are extracted: "claude" (the Claude Code CLI), "api" (an Anthropic API key stored with `vaire auth anthropic`) or "off".
+mode = "claude"
+# The command that runs the model. Applies only to mode = "claude".
 runner = "claude"
 model = "claude-sonnet-5-5"
 
@@ -136,7 +139,11 @@ mod tests {
             .replace("\nnotes_repo_path = \"\"\n", "\nnotes_repo_path = \"/n\"\n");
         let p = d.path().join("config.toml");
         std::fs::write(&p, filled).unwrap();
-        assert_eq!(load_config(&p).unwrap(), load_config(&minimal(d.path())).unwrap());
+        // The one deliberate difference: the template ships Claude Meetings off (it needs a git remote).
+        let mut cfg = load_config(&p).unwrap();
+        assert!(!cfg.sources.claude_meetings.enabled);
+        cfg.sources.claude_meetings.enabled = true;
+        assert_eq!(cfg, load_config(&minimal(d.path())).unwrap());
     }
 
     #[test]
@@ -173,6 +180,23 @@ mod tests {
         let p = d.path().join("config.toml");
         write_template_with(&p, false, || None).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().contains("\nowner_name = \"\"\n"));
+    }
+
+    #[test]
+    fn template_disables_claude_meetings_and_documents_modes() {
+        let t = template();
+        assert!(t.contains("mode = \"claude\""), "{t}");
+        assert!(t.contains("[sources.claude_meetings]\nenabled = false"), "{t}");
+        let filled = t
+            .replace("\nowner_name = \"\"\n", "\nowner_name = \"K\"\n")
+            .replace("\nowner_emails = []\n", "\nowner_emails = [\"k@x.com\"]\n")
+            .replace("\nnotes_repo_path = \"\"\n", "\nnotes_repo_path = \"/n\"\n");
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, filled).unwrap();
+        let cfg = load_config(&p).unwrap();
+        assert_eq!(cfg.extraction.mode, crate::config::ExtractionMode::Claude);
+        assert!(!cfg.sources.claude_meetings.enabled);
     }
 
     #[test]

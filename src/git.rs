@@ -8,6 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 pub struct Git {
     root: PathBuf,
+    program: std::ffi::OsString,
 }
 
 pub const BUSY: &str = "git: repository busy (a rebase, merge, cherry-pick or revert is in progress, or paths are unmerged); git skipped";
@@ -30,13 +31,27 @@ pub struct Published {
     pub errors: Vec<String>,
 }
 
+/// What the notes root is, as far as git goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoKind {
+    /// No repository, or a folder inside one (a subfolder of some outer repo is not ours).
+    NotRepo,
+    /// The root of a repository with no remote: commit only.
+    NoRemote,
+    /// The root of a repository with at least one remote.
+    Remote,
+}
+
 impl Git {
     pub fn new(root: &Path) -> Git {
-        Git { root: root.to_path_buf() }
+        Git {
+            root: root.to_path_buf(),
+            program: "git".into(),
+        }
     }
 
     fn run(&self, args: &[&str]) -> std::io::Result<Output> {
-        Command::new("git")
+        Command::new(&self.program)
             .args(args)
             .current_dir(&self.root)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -72,6 +87,76 @@ impl Git {
     /// Is the notes root inside a git work tree?
     pub fn is_repo(&self) -> bool {
         self.ok("rev-parse", &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| o == "true")
+    }
+
+    /// The notes root is a repository only when it is that repository's top level; a folder nested
+    /// in an unrelated repo is `NotRepo`. Paths are compared canonicalized, never as strings.
+    /// If git can't tell (it won't spawn, or rev-parse fails for a reason other than "not a
+    /// repository", such as a git missing from the scheduler's PATH), a `.git` in the root means
+    /// `Remote`, so the run takes the full git path and reports git's errors instead of silently
+    /// dropping versioning. Without a `.git` it is `NotRepo`.
+    pub fn kind(&self) -> RepoKind {
+        let unknown = || {
+            if self.root.join(".git").exists() {
+                RepoKind::Remote
+            } else {
+                RepoKind::NotRepo
+            }
+        };
+        let out = Command::new(&self.program)
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output();
+        let Ok(out) = out else { return unknown() };
+        if !out.status.success() {
+            // A `.git` that git cannot use (such as a file naming a missing gitdir) is a damaged
+            // repository, not a plain folder: take the full git path and report git's errors.
+            if self.root.join(".git").exists() {
+                return RepoKind::Remote;
+            }
+            let err = String::from_utf8_lossy(&out.stderr);
+            return if err.contains("not a git repository") || err.contains("work tree") {
+                RepoKind::NotRepo
+            } else {
+                unknown()
+            };
+        }
+        let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let (Ok(top), Ok(root)) = (
+            std::fs::canonicalize(top),
+            std::fs::canonicalize(&self.root),
+        ) else {
+            return unknown();
+        };
+        if top != root {
+            RepoKind::NotRepo
+        } else if self.has_remote() {
+            RepoKind::Remote
+        } else {
+            RepoKind::NoRemote
+        }
+    }
+
+    /// The top folder of a repository that contains the root without being the root itself
+    /// (`kind()` is `NotRepo` then). Used by `doctor` to tell this apart from a plain folder.
+    pub fn enclosing_toplevel(&self) -> Option<PathBuf> {
+        let out = Command::new(&self.program)
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let top = std::fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim()).ok()?;
+        let root = std::fs::canonicalize(&self.root).ok()?;
+        (top != root).then_some(top)
     }
 
     pub fn has_remote(&self) -> bool {
@@ -180,8 +265,9 @@ impl Git {
         self.ok("push", &["push", "--quiet"]).map(|_| true).map_err(|_| "git push rejected twice".into())
     }
 
-    /// Commit the owned paths, then push. Every failure is reported, none is fatal.
-    pub fn publish(&self, owned: &[&str], message: &str) -> Published {
+    /// Commit the owned paths, then push (unless `push` is false). Every failure is reported,
+    /// none is fatal.
+    pub fn publish(&self, owned: &[&str], message: &str, push: bool) -> Published {
         let mut out = Published::default();
         // Never stage over a conflict or into someone's operation.
         if self.busy() {
@@ -192,9 +278,11 @@ impl Git {
             Ok(c) => out.commit = c,
             Err(e) => out.errors.push(e),
         }
-        match self.push() {
-            Ok(p) => out.pushed = p,
-            Err(e) => out.errors.push(e),
+        if push {
+            match self.push() {
+                Ok(p) => out.pushed = p,
+                Err(e) => out.errors.push(e),
+            }
         }
         if out.commit.is_some() {
             // A retry's rebase rewrites our commit; report the one on the branch.
@@ -203,5 +291,90 @@ impl Git {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g(dir: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    #[test]
+    fn kind_of_plain_folder_nested_repo_no_remote_and_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(Git::new(&plain).kind(), RepoKind::NotRepo);
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        g(&repo, &["config", "user.name", "Rodion"]);
+        g(&repo, &["config", "user.email", "rodion@example.com"]);
+        let nested = repo.join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(Git::new(&nested).kind(), RepoKind::NotRepo);
+
+        assert_eq!(Git::new(&repo).kind(), RepoKind::NoRemote);
+        g(
+            &repo,
+            &["remote", "add", "origin", "https://example.com/notes.git"],
+        );
+        assert_eq!(Git::new(&repo).kind(), RepoKind::Remote);
+
+        // A missing folder is not a repository either.
+        assert_eq!(
+            Git::new(&tmp.path().join("missing")).kind(),
+            RepoKind::NotRepo
+        );
+    }
+
+    #[test]
+    fn dangling_git_file_is_not_a_plain_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        assert_eq!(Git::new(tmp.path()).kind(), RepoKind::Remote);
+    }
+
+    #[test]
+    fn enclosing_toplevel_only_for_a_folder_inside_another_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(Git::new(&plain).enclosing_toplevel(), None);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        let nested = repo.join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(Git::new(&nested).enclosing_toplevel(), Some(std::fs::canonicalize(&repo).unwrap()));
+        assert_eq!(Git::new(&repo).enclosing_toplevel(), None);
+    }
+
+    #[test]
+    fn kind_falls_back_to_the_full_git_path_when_git_cannot_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut git = Git::new(tmp.path());
+        git.program = "vaire-no-such-git-program".into();
+        assert_eq!(git.kind(), RepoKind::NotRepo, "no .git, nothing to version");
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        assert_eq!(
+            git.kind(),
+            RepoKind::Remote,
+            "a .git means the run reports git's own errors"
+        );
     }
 }

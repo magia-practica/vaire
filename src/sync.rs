@@ -16,9 +16,9 @@ use serde::Serialize;
 use serde_norway::Value;
 
 use crate::calendar::{CalendarEvent, CalendarProvider};
-use crate::config::{CalendarProviderKind, Config};
+use crate::config::{CalendarProviderKind, Config, ExtractionMode};
 use crate::extract::{input_hash_from_digests, notes_digest, tidy_extraction, ClaudeCli, Extraction, Extractor};
-use crate::git::{Git, PullOutcome};
+use crate::git::{Git, PullOutcome, RepoKind};
 use crate::markdown::existing::{parse_existing, parse_lists, ExistingFile};
 use crate::markdown::render::{transcript_disposition, Disposition};
 use crate::matching::{assemble_with_warnings, choose_transcript, Assembled};
@@ -44,6 +44,13 @@ pub struct Deps {
     pub state_dir: PathBuf,
     /// Enabled sources left out because their program is not installed (reported, not degraded).
     pub not_installed: Vec<SourceName>,
+    /// Which extraction mode the run follows. `Off` never calls the extractor.
+    pub extraction: ExtractionMode,
+    /// Why extraction can't run this time (API mode without a usable key). When set, no meeting
+    /// is extracted and the message is reported once per run.
+    pub extraction_blocked: Option<String>,
+    /// Setup warnings, copied into the report (for example a source left out).
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -82,6 +89,12 @@ pub fn default_state_dir() -> PathBuf {
     }
 }
 
+/// The Claude Meetings inbox arrives through `git pull`, so it needs a notes folder that is a
+/// repository (at its top level) with a remote.
+pub fn claude_meetings_usable(root: &Path) -> bool {
+    Git::new(root).kind() == RepoKind::Remote
+}
+
 /// The real sources, calendar and extractor, honouring `sources.<name>.enabled`.
 /// Builds one source of each kind, so Granola's account-wide call limit holds for the run.
 pub fn deps_from_config(cfg: &Config) -> Result<Deps> {
@@ -118,8 +131,16 @@ pub fn deps_from_config(cfg: &Config) -> Result<Deps> {
         let auth = google.clone().expect("google auth built when gemini is enabled");
         sources.push(Box::new(GeminiSource::new(auth, cfg.timezone, &cfg.owner_name, &cfg.owner_emails)));
     }
+    let mut warnings = Vec::new();
     if cfg.sources.claude_meetings.enabled {
-        sources.push(Box::new(ClaudeMeetingsInbox::new(&cfg.notes_repo_path)));
+        if claude_meetings_usable(&cfg.notes_repo_path) {
+            sources.push(Box::new(ClaudeMeetingsInbox::new(&cfg.notes_repo_path)));
+        } else {
+            not_installed.push(SourceName::ClaudeMeetings);
+            warnings.push(
+                "claude_meetings: skipped; it needs a notes folder that is a git repository with a remote".to_string(),
+            );
+        }
     }
 
     let calendar: Box<dyn CalendarProvider> = match cfg.calendar.provider {
@@ -133,13 +154,35 @@ pub fn deps_from_config(cfg: &Config) -> Result<Deps> {
         CalendarProviderKind::Eventkit => anyhow::bail!("calendar.provider = \"eventkit\" is only available on macOS"),
     };
 
+    let mut extraction_blocked = None;
+    let extractor: Arc<dyn Extractor + Send + Sync> = match cfg.extraction.mode {
+        // `Off` keeps an extractor that is never called.
+        ExtractionMode::Claude | ExtractionMode::Off => Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() }),
+        ExtractionMode::Api => match crate::auth::anthropic::get_key() {
+            Ok(Some(key)) => Arc::new(crate::extract_api::AnthropicApi::new(key)),
+            Ok(None) => {
+                extraction_blocked =
+                    Some("extraction: no Anthropic API key stored; run `vaire auth anthropic`".to_string());
+                Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() })
+            }
+            Err(_) => {
+                // The underlying error text is never shown.
+                extraction_blocked = Some("extraction: the credential store is unavailable".to_string());
+                Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() })
+            }
+        },
+    };
+
     Ok(Deps {
         sources,
         calendar,
-        extractor: Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() }),
+        extractor,
         git: true,
         state_dir: default_state_dir(),
         not_installed,
+        extraction: cfg.extraction.mode,
+        extraction_blocked,
+        warnings,
     })
 }
 
@@ -703,10 +746,17 @@ async fn extract(run: &Run<'_>, b: &mut Built, errors: &mut Vec<String>) -> (boo
         let p = b.existing_text.as_deref().map(parse_lists).unwrap_or_default();
         Extraction { action_items: p.action_items, decisions: p.decisions, deadlines: p.deadlines }
     };
-    let (ok, lists, new_hash) = if b.existing_text.is_some() && b.prior_hash.as_deref() == Some(hash.as_str()) {
+    let (ok, lists, new_hash) = if run.deps.extraction == ExtractionMode::Off {
+        // Nothing to extract; the lists and the stored hash stay as they are, and the meeting
+        // counts as extracted so it still finalizes on schedule.
+        (true, previous(), None)
+    } else if b.existing_text.is_some() && b.prior_hash.as_deref() == Some(hash.as_str()) {
         (true, previous(), None)
     } else if inputs.values().all(|t| t.trim().is_empty()) {
         (true, Extraction::default(), Some(hash))
+    } else if run.deps.extraction_blocked.is_some() {
+        // The run reports the reason once; the meeting is not extracted, so it can't finalize.
+        (false, previous(), None)
     } else {
         let extractor = run.deps.extractor.clone();
         let cfg = run.cfg.clone();
@@ -769,13 +819,25 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
         Err(e) => return Err(e).with_context(|| format!("cannot lock {}", lock_path.display())),
     };
 
+    // Reported once per run, not per meeting. Not a degraded run.
+    if let Some(msg) = &deps.extraction_blocked {
+        report.errors.push(msg.clone());
+    }
+
     let root = cfg.notes_repo_path.clone();
+    report.warnings.extend(deps.warnings.iter().cloned());
     let mut git = deps.git.then(|| Git::new(&root));
+    // Worked out once per run. A plain folder (or one nested in an unrelated repo) gets no git at
+    // all; a repo without a remote commits only. A skipped pull counts as a good one.
+    let kind = git.as_ref().map(|g| g.kind());
+    if kind == Some(RepoKind::NotRepo) {
+        git = None;
+    }
 
     // 2. Pull. A busy repo, or a pull that left something to resolve, means no git this run
     // (files are still written).
     let mut pulled = true;
-    if let Some(g) = &git {
+    if let Some(g) = git.as_ref().filter(|_| kind == Some(RepoKind::Remote)) {
         match g.pull() {
             PullOutcome::Ok => {}
             PullOutcome::Failed(e) => {
@@ -997,7 +1059,11 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
     // 9. Commit and push the owned paths.
     if let Some(g) = &git {
         let message = format!("vaire: {} written, {} moved ({})", report.written, report.moved, iso(now));
-        let published = g.publish(&[cfg.notes_folder.as_str(), ".vaire", "inbox"], &message);
+        let published = g.publish(
+            &[cfg.notes_folder.as_str(), ".vaire", "inbox"],
+            &message,
+            kind == Some(RepoKind::Remote),
+        );
         report.commit = published.commit;
         report.pushed = published.pushed;
         report.errors.extend(published.errors);
@@ -1006,8 +1072,24 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
 }
 
 fn fill_sources(report: &mut RunReport, r: &Run) {
+    let warned: BTreeSet<SourceName> = r
+        .deps
+        .not_installed
+        .iter()
+        .copied()
+        .filter(|s| {
+            r.deps
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{}:", s.as_str())))
+        })
+        .collect();
     for s in &r.deps.not_installed {
         report.per_source.insert(*s, SourceStatus::NotInstalled);
+        // A setup warning for the source already says why it was left out.
+        if warned.contains(s) {
+            continue;
+        }
         let w = format!("{} enabled but not installed; skipped", s.as_str());
         if !report.warnings.contains(&w) {
             report.warnings.push(w);

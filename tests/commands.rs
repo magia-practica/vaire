@@ -46,3 +46,30 @@ fn bad_arguments_exit_2() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
     }
 }
+
+#[test]
+fn version_prints_the_crate_version() {
+    for flag in ["--version", "-V"] {
+        let out = vaire().arg(flag).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("vaire {}\n", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
+fn auth_anthropic_rejects_a_bad_key_without_echoing_it() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = vaire()
+        .args(["auth", "anthropic"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"not-a-key-SECRET\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("SECRET"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
+}

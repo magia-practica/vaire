@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, FixedOffset, SecondsFormat};
 use serde_norway::Value;
 
 use crate::attendance::{attendance_callout, resolve_attendance, Attended};
-use crate::config::Config;
+use crate::config::{Config, ExtractionMode};
 use crate::items::{is_owner, merge_action_items, merge_deadlines, merge_decisions, normalize_task_text};
 use crate::markdown::demote::demote_headings;
 use crate::markdown::existing::{notes_begin_marker, ExistingFile, END_MARKER, MY_NOTES_HEADING, TRANSCRIPT_BEGIN};
@@ -237,30 +237,35 @@ pub fn render_meeting_with_status(
         parts.push(format!("{c}\n"));
     }
     let list = |lines: Vec<String>| if lines.is_empty() { NONE_RECORDED.to_string() } else { lines.join("\n") };
-    parts.push(section(
-        "## Action items",
-        &list(merge_action_items(m.action_items.clone()).iter().map(|i| action_line(i, cfg, existing)).collect()),
-    ));
-    parts.push(section(
-        "## Decisions",
-        &list(
-            merge_decisions(m.decisions.clone())
-                .iter()
-                .map(|d| format!("- {}{}", d.text.trim(), tag(&d.sources)))
-                .collect(),
-        ),
-    ));
+    // Off mode leaves out an empty list's section unless the file already has that heading.
+    let off = cfg.extraction.mode == ExtractionMode::Off;
+    let skip = |heading: &str, empty: bool| {
+        off && empty && !existing.is_some_and(|e| e.list_headings.contains(heading))
+    };
+    let actions = merge_action_items(m.action_items.clone());
+    if !skip("## Action items", actions.is_empty()) {
+        parts.push(section("## Action items", &list(actions.iter().map(|i| action_line(i, cfg, existing)).collect())));
+    }
+    let decisions = merge_decisions(m.decisions.clone());
+    if !skip("## Decisions", decisions.is_empty()) {
+        parts.push(section(
+            "## Decisions",
+            &list(decisions.iter().map(|d| format!("- {}{}", d.text.trim(), tag(&d.sources))).collect()),
+        ));
+    }
     let mut deadlines = merge_deadlines(m.deadlines.clone());
     deadlines.sort_by_key(|d| d.date);
-    parts.push(section(
-        "## Deadlines",
-        &list(
-            deadlines
-                .iter()
-                .map(|d| format!("- {} — {}{}", d.date.format("%Y-%m-%d"), d.text.trim(), tag(&d.sources)))
-                .collect(),
-        ),
-    ));
+    if !skip("## Deadlines", deadlines.is_empty()) {
+        parts.push(section(
+            "## Deadlines",
+            &list(
+                deadlines
+                    .iter()
+                    .map(|d| format!("- {} — {}{}", d.date.format("%Y-%m-%d"), d.text.trim(), tag(&d.sources)))
+                    .collect(),
+            ),
+        ));
+    }
 
     for s in SourceName::ALL {
         let heading = format!("## Notes — {}", s.heading());

@@ -1,7 +1,7 @@
 //! Reads back what a previous render wrote: front matter, ticked action items,
 //! marker-delimited notes/transcript sections, and the user's own notes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
@@ -40,6 +40,9 @@ pub struct ExistingFile {
     /// A begin marker never closed before `## My notes` / EOF. That section was not
     /// recorded, so keeping sections from this file is refused.
     pub malformed: bool,
+    /// Which of `## Action items`, `## Decisions` and `## Deadlines` the file has (outside any
+    /// marked region and above `## My notes`). Off mode leaves a missing one out.
+    pub list_headings: BTreeSet<String>,
 }
 
 fn bare(line: &str) -> &str {
@@ -87,6 +90,7 @@ pub fn parse_existing(text: &str) -> ExistingFile {
     let mut transcript = None;
     let (mut in_actions, mut done) = (false, false);
     let mut region: Option<(Region, String)> = None;
+    let mut list_headings = BTreeSet::new();
 
     for (i, line) in lines[..my_idx].iter().enumerate() {
         let b = bare(line);
@@ -122,6 +126,9 @@ pub fn parse_existing(text: &str) -> ExistingFile {
             }
         }
         if b.starts_with("## ") {
+            if matches!(b.trim(), "## Action items" | "## Decisions" | "## Deadlines") {
+                list_headings.insert(b.trim().to_string());
+            }
             if b.trim() == "## Action items" && !done {
                 in_actions = true;
             } else if in_actions {
@@ -148,6 +155,7 @@ pub fn parse_existing(text: &str) -> ExistingFile {
         transcript,
         transcript_mode,
         malformed,
+        list_headings,
     }
 }
 

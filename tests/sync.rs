@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Once};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use vaire::calendar::{CalendarEvent, CalendarProvider};
-use vaire::config::{load_config, Config};
+use vaire::config::{load_config, Config, ExtractionMode};
 use vaire::extract::{ExtractError, Extraction, Extractor};
 use vaire::model::{ActionItem, Attendee, Decision, Signal, SourceName, SourceStatus, Transcript};
 use vaire::sources::{Candidate, Fetched, Source, SourceError};
@@ -258,6 +258,18 @@ fn harness(backfill_start: &str, batch: u32, overlap: u32) -> H {
     git(&root, &["add", "README.md"]);
     git(&root, &["commit", "-q", "-m", "init"]);
     git(&root, &["push", "-q", "-u", "origin", "main"]);
+    finish_harness(tmp, base, root, remote, backfill_start, batch, overlap)
+}
+
+fn finish_harness(
+    tmp: tempfile::TempDir,
+    base: PathBuf,
+    root: PathBuf,
+    remote: PathBuf,
+    backfill_start: &str,
+    batch: u32,
+    overlap: u32,
+) -> H {
     let cfg_path = base.join("config.toml");
     std::fs::write(
         &cfg_path,
@@ -274,11 +286,86 @@ fn harness(backfill_start: &str, batch: u32, overlap: u32) -> H {
     H { _tmp: tmp, base, root, remote, state_dir, cfg }
 }
 
+fn temp_base() -> (tempfile::TempDir, PathBuf) {
+    git_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = if cfg!(target_os = "macos") {
+        tmp.path().canonicalize().unwrap()
+    } else {
+        tmp.path().to_path_buf()
+    };
+    (tmp, base)
+}
+
+/// The notes root is a plain folder: no git anywhere.
+fn plain_harness() -> H {
+    let (tmp, base) = temp_base();
+    let root = base.join("notes");
+    std::fs::create_dir(&root).unwrap();
+    finish_harness(
+        tmp,
+        base.clone(),
+        root,
+        base.join("remote.git"),
+        "2026-11-01",
+        20,
+        6,
+    )
+}
+
+/// The notes root is `outer/notes`, inside an unrelated repo with one commit.
+fn nested_harness() -> H {
+    let (tmp, base) = temp_base();
+    let outer = base.join("outer");
+    std::fs::create_dir(&outer).unwrap();
+    git(&outer, &["init", "-q", "-b", "main"]);
+    git(&outer, &["config", "user.name", "Rodion"]);
+    git(&outer, &["config", "user.email", "rodion@example.com"]);
+    std::fs::write(outer.join("README.md"), "dotfiles\n").unwrap();
+    git(&outer, &["add", "README.md"]);
+    git(&outer, &["commit", "-q", "-m", "init"]);
+    let root = outer.join("notes");
+    std::fs::create_dir(&root).unwrap();
+    finish_harness(
+        tmp,
+        base.clone(),
+        root,
+        base.join("remote.git"),
+        "2026-11-01",
+        20,
+        6,
+    )
+}
+
+/// The notes root is a repository with no remote.
+fn local_repo_harness() -> H {
+    let (tmp, base) = temp_base();
+    let root = base.join("notes");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Rodion"]);
+    git(&root, &["config", "user.email", "rodion@example.com"]);
+    std::fs::write(root.join("README.md"), "notes\n").unwrap();
+    git(&root, &["add", "README.md"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    finish_harness(
+        tmp,
+        base.clone(),
+        root,
+        base.join("remote.git"),
+        "2026-11-01",
+        20,
+        6,
+    )
+}
+
 struct Run {
     not_installed: Vec<SourceName>,
     sources: Vec<FakeSource>,
     events: Vec<CalendarEvent>,
     extractor: FakeExtractor,
+    mode: ExtractionMode,
+    blocked: Option<String>,
     hook: Option<Hook>,
     log: Log,
     calendar_calls: Arc<Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>>,
@@ -291,6 +378,8 @@ impl Run {
             sources: vec![],
             events,
             extractor: FakeExtractor { calls: Arc::new(AtomicUsize::new(0)), fail: false },
+            mode: ExtractionMode::Claude,
+            blocked: None,
             hook: None,
             log: Log::default(),
             calendar_calls: Arc::default(),
@@ -315,6 +404,9 @@ impl Run {
             git: true,
             state_dir: h.state_dir.clone(),
             not_installed: self.not_installed,
+            extraction: self.mode,
+            extraction_blocked: self.blocked,
+            warnings: vec![],
         }
     }
 }
@@ -603,7 +695,10 @@ async fn failed_fetch_is_meeting_error_not_degraded() {
     assert_eq!(rep.errors.len(), 1, "{:?}", rep.errors);
     assert!(rep.errors[0].contains("bad1"));
     assert_eq!(rep.written, 1);
-    assert_eq!(load_state(&h.root).unwrap().last_successful_run, Some(now()));
+    assert_eq!(
+        load_state(&h.root).unwrap().last_successful_run,
+        Some(now())
+    );
 }
 
 /// Carry-over 2: every fetch failed, so the source counts as unavailable.
@@ -819,7 +914,8 @@ fn deps_from_config_honours_enabled() {
     let cfg = load_config(&p).unwrap();
     let deps = deps_from_config(&cfg).unwrap();
     let names: Vec<SourceName> = deps.sources.iter().map(|s| s.name()).collect();
-    assert_eq!(names, vec![Granola, ClaudeMeetings]);
+    // The notes folder is not a repository with a remote, so Claude Meetings is left out.
+    assert_eq!(names, vec![Granola]);
     assert!(deps.git);
 }
 
@@ -1100,6 +1196,7 @@ fn deps_from_config_skips_uninstalled_yogurt() {
         &p,
         "notes_repo_path = \"/nonexistent/notes\"\nowner_name = \"Test Owner\"\nowner_emails = [\"owner@example.com\"]\n\
          timezone = \"America/Los_Angeles\"\n[google]\nclient_file = \"/nonexistent/client.json\"\n\
+         [sources.claude_meetings]\nenabled = false\n\
          [sources.yogurt]\nenabled = true\nmcp_path = \"/nonexistent/yogurt-mcp\"\n",
     )
     .unwrap();
@@ -1120,7 +1217,10 @@ async fn not_installed_source_is_not_degraded_and_backfill_advances() {
     assert_eq!(rep.per_source.get(&Yogurt), Some(&SourceStatus::NotInstalled));
     assert!(rep.warnings.iter().any(|w| w.contains("yogurt") && w.contains("not installed")), "{:?}", rep.warnings);
     assert_eq!(load_state(&h.root).unwrap().backfill_cursor, Some(day(2026, 11, 28)));
-    assert_eq!(load_state(&h.root).unwrap().last_successful_run, Some(now()));
+    assert_eq!(
+        load_state(&h.root).unwrap().last_successful_run,
+        Some(now())
+    );
 }
 
 /// Fix round 2, item 2: a final meeting whose fetch always fails is never fetched and never
@@ -1183,4 +1283,218 @@ async fn failed_pull_without_claude_meetings_still_advances() {
     let st = load_state(&h.root).unwrap();
     assert_eq!(st.last_successful_run, Some(now()));
     assert_eq!(st.backfill_cursor, Some(day(2026, 11, 1)));
+}
+
+// ------------------------------------------------------------------ optional git
+
+#[tokio::test]
+async fn plain_folder_writes_files_without_git_or_errors() {
+    let h = plain_harness();
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(rep.commit.is_none() && !rep.pushed, "{rep:?}");
+    assert!(!h.root.join(".git").exists());
+    assert_eq!(md_files(&h.root.join("meetings")).len(), 1);
+}
+
+#[tokio::test]
+async fn nested_folder_never_commits_into_the_outer_repo() {
+    let h = nested_harness();
+    let outer = h.root.parent().unwrap().to_path_buf();
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(rep.commit.is_none() && !rep.pushed, "{rep:?}");
+    assert_eq!(git(&outer, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    let status = git(&outer, &["status", "--porcelain"]);
+    assert!(status.contains("?? notes/"), "{status}");
+}
+
+#[tokio::test]
+async fn repo_without_remote_commits_and_does_not_push_or_error() {
+    let h = local_repo_harness();
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(!rep.pushed, "{rep:?}");
+    let commit = rep.commit.clone().expect("committed locally");
+    assert_eq!(git(&h.root, &["rev-parse", "HEAD"]).trim(), commit);
+    assert_eq!(git(&h.root, &["rev-list", "--count", "HEAD"]).trim(), "2");
+}
+
+/// A skipped pull is not a failed one: with Claude Meetings in the run it must not hold the window.
+#[tokio::test]
+async fn plain_folder_with_claude_meetings_source_is_not_stale() {
+    let h = plain_harness();
+    let r = backfill_meetings().source(ClaudeMeetings, vec![]);
+    let rep = sync(&h, r, now(), 1).await;
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(
+        load_state(&h.root).unwrap().last_successful_run,
+        Some(now())
+    );
+}
+
+#[test]
+fn claude_meetings_in_plain_folder_is_a_warning_not_an_error() {
+    let h = plain_harness();
+    assert!(!vaire::sync::claude_meetings_usable(&h.root));
+    let mut cfg = h.cfg.clone();
+    cfg.sources.claude_meetings.enabled = true;
+    cfg.sources.yogurt.enabled = false;
+    let deps = deps_from_config(&cfg).unwrap();
+    assert!(deps.sources.iter().all(|s| s.name() != ClaudeMeetings));
+    assert_eq!(deps.not_installed, vec![ClaudeMeetings]);
+    assert_eq!(deps.warnings, vec!["claude_meetings: skipped; it needs a notes folder that is a git repository with a remote"]);
+}
+
+#[test]
+fn claude_meetings_in_remote_repo_is_kept_without_warnings() {
+    let h = harness("2026-11-01", 20, 6);
+    let mut cfg = h.cfg.clone();
+    cfg.sources.claude_meetings.enabled = true;
+    cfg.sources.yogurt.enabled = false;
+    let deps = deps_from_config(&cfg).unwrap();
+    assert!(deps.sources.iter().any(|s| s.name() == ClaudeMeetings));
+    assert!(deps.warnings.is_empty(), "{:?}", deps.warnings);
+    assert!(deps.not_installed.is_empty());
+}
+
+#[tokio::test]
+async fn deps_warnings_reach_the_report_without_errors_or_degrading() {
+    let h = plain_harness();
+    let mut deps = two_source_run("n").deps(&h);
+    deps.not_installed = vec![ClaudeMeetings];
+    deps.warnings = vec![
+        "claude_meetings: skipped; it needs a notes folder that is a git repository with a remote"
+            .into(),
+    ];
+    let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
+    assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+    assert!(
+        rep.warnings[0].starts_with("claude_meetings: skipped"),
+        "{:?}",
+        rep.warnings
+    );
+    assert!(rep.errors.is_empty() && !rep.degraded, "{rep:?}");
+}
+
+// ------------------------------------------------------------------ extraction modes
+
+/// An extractor that must never run.
+struct PanicExtractor;
+
+impl Extractor for PanicExtractor {
+    fn extract(&self, _: &BTreeMap<SourceName, String>, _: &Config) -> Result<Extraction, ExtractError> {
+        panic!("the extractor must not be called");
+    }
+}
+
+fn panicking_deps(r: Run, h: &H, mode: ExtractionMode, blocked: Option<String>) -> Deps {
+    let mut d = r.deps(h);
+    d.extractor = Arc::new(PanicExtractor);
+    d.extraction = mode;
+    d.extraction_blocked = blocked;
+    d
+}
+
+#[tokio::test]
+async fn off_mode_never_calls_the_extractor_and_finalizes() {
+    let mut h = harness("2026-11-01", 20, 6);
+    h.cfg.extraction.mode = ExtractionMode::Off;
+    set_last_run(&h, t("2026-11-28T12:00:00-08:00"));
+    let deps = panicking_deps(old_meeting_run(false), &h, ExtractionMode::Off, None);
+    let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    let e = load_state(&h.root).unwrap().index["evt9_20261129T180000Z"].clone();
+    assert_eq!(e.status, "final");
+    assert!(e.complete);
+    let text = only_file(&h);
+    assert!(!text.contains("## Action items"), "{text}");
+}
+
+#[tokio::test]
+async fn off_then_on_with_unchanged_notes_keeps_lists() {
+    let mut h = harness("2026-11-01", 20, 6);
+    let r1 = two_source_run("granola notes one");
+    let calls = r1.extractor.calls.clone();
+    sync(&h, r1, now(), 0).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(only_file(&h).contains("Send the synthetic report"));
+
+    h.cfg.extraction.mode = ExtractionMode::Off;
+    let r2 = two_source_run("granola notes one");
+    let deps = panicking_deps(r2, &h, ExtractionMode::Off, None);
+    run(&h.cfg, deps, now() + Duration::hours(1), 0).await.unwrap();
+    assert!(only_file(&h).contains("Send the synthetic report"), "kept in off mode");
+
+    h.cfg.extraction.mode = ExtractionMode::Claude;
+    let mut r3 = two_source_run("granola notes one");
+    r3.extractor.calls = calls.clone();
+    sync(&h, r3, now() + Duration::hours(2), 0).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged notes: no re-extraction after off");
+    assert!(only_file(&h).contains("Send the synthetic report"));
+}
+
+#[tokio::test]
+async fn blocked_extraction_reports_once_and_does_not_finalize() {
+    let h = harness("2026-11-01", 20, 6);
+    set_last_run(&h, t("2026-11-28T12:00:00-08:00"));
+    let msg = "extraction: no Anthropic API key stored; run `vaire auth anthropic`".to_string();
+    let r = Run::new(vec![
+        event("evt9_20261129T180000Z", "Old one", "2026-11-29T10:00:00-08:00"),
+        event("evt8_20261129T200000Z", "Other", "2026-11-29T12:00:00-08:00"),
+    ])
+    .source(
+        Gemini,
+        vec![
+            ok(cand(Gemini, "doc9", "Old one", "2026-11-29T10:00:00-08:00"), "old gemini notes"),
+            ok(cand(Gemini, "doc8", "Other", "2026-11-29T12:00:00-08:00"), "other gemini notes"),
+        ],
+    );
+    let deps = panicking_deps(r, &h, ExtractionMode::Api, Some(msg.clone()));
+    let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
+    assert_eq!(rep.errors, vec![msg], "{rep:?}");
+    assert!(!rep.degraded);
+    let st = load_state(&h.root).unwrap();
+    assert_eq!(st.index.len(), 2, "{:?}", st.index.keys().collect::<Vec<_>>());
+    assert!(st.index.values().all(|e| e.status != "final" && !e.complete), "{:?}", st.index);
+}
+
+#[tokio::test]
+async fn off_mode_with_changed_notes_keeps_ticks_and_hash() {
+    let mut h = harness("2026-11-01", 20, 6);
+    let r1 = two_source_run("granola notes one");
+    let calls = r1.extractor.calls.clone();
+    sync(&h, r1, now(), 0).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hash1 = load_state(&h.root).unwrap().index["evt1_20261202T180000Z"].extraction_hash.clone();
+    assert!(hash1.is_some());
+
+    // The user ticks the item. The edit is old enough not to count as a live edit.
+    let f = md_files(&h.root.join("meetings")).remove(0);
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.contains("- [ ] Send the synthetic report"), "{text}");
+    std::fs::write(&f, text.replace("- [ ] Send the synthetic report", "- [x] Send the synthetic report")).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs((now() - Duration::hours(1)).timestamp() as u64);
+    std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+
+    h.cfg.extraction.mode = ExtractionMode::Off;
+    let deps = panicking_deps(two_source_run("granola notes CHANGED"), &h, ExtractionMode::Off, None);
+    let rep = run(&h.cfg, deps, now() + Duration::hours(1), 0).await.unwrap();
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(rep.written, 1, "{rep:?}");
+
+    let out = only_file(&h);
+    assert!(out.contains("granola notes CHANGED"));
+    assert!(out.contains("- [x] Send the synthetic report"), "tick kept:\n{out}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no extraction in off mode");
+    let hash2 = load_state(&h.root).unwrap().index["evt1_20261202T180000Z"].extraction_hash.clone();
+    assert_eq!(hash2, hash1, "stored hash untouched");
 }
