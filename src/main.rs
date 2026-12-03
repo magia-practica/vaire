@@ -5,6 +5,8 @@ const USAGE: &str = "usage:
   vaire sync [--backfill-batches N] [--config PATH]
   vaire auth granola
   vaire auth google [--config PATH]
+  vaire auth anthropic
+  vaire auth anthropic --remove
   vaire doctor [--config PATH]
   vaire init [--config PATH] [--force]
   vaire install-schedule [--config PATH] [--uninstall]
@@ -23,6 +25,8 @@ async fn main() -> ExitCode {
         ["doctor", rest @ ..] => return doctor(rest).await,
         ["init", rest @ ..] => return init(rest),
         ["auth", "granola"] => auth_granola().await,
+        ["auth", "anthropic"] => auth_anthropic(false),
+        ["auth", "anthropic", "--remove"] => auth_anthropic(true),
         ["auth", "google", rest @ ..] => match config_flag(rest) {
             Some(config) => auth_google(config).await,
             None => return usage(),
@@ -222,5 +226,27 @@ async fn auth_google(config: Option<PathBuf>) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no Google client file location; set google.client_file in the config"))?;
     vaire::auth::google::sign_in(&file).await?;
     println!("Google: signed in");
+    Ok(())
+}
+
+/// Stores or removes the Anthropic API key. Output and errors never contain the key.
+fn auth_anthropic(remove: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    if remove {
+        let removed = vaire::auth::anthropic::remove_key()?;
+        println!("{}", if removed { "removed" } else { "no key stored" });
+        return Ok(());
+    }
+    let raw = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Anthropic API key: ").map_err(|_| anyhow::anyhow!("could not read the API key"))?
+    } else {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|_| anyhow::anyhow!("could not read the API key"))?;
+        line
+    };
+    vaire::auth::anthropic::store_key(&raw)?;
+    println!("stored");
     Ok(())
 }
