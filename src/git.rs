@@ -30,6 +30,17 @@ pub struct Published {
     pub errors: Vec<String>,
 }
 
+/// What the notes root is, as far as git goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoKind {
+    /// No repository, or a folder inside one (a subfolder of some outer repo is not ours).
+    NotRepo,
+    /// The root of a repository with no remote: commit only.
+    NoRemote,
+    /// The root of a repository with at least one remote.
+    Remote,
+}
+
 impl Git {
     pub fn new(root: &Path) -> Git {
         Git { root: root.to_path_buf() }
@@ -72,6 +83,25 @@ impl Git {
     /// Is the notes root inside a git work tree?
     pub fn is_repo(&self) -> bool {
         self.ok("rev-parse", &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| o == "true")
+    }
+
+    /// The notes root is a repository only when it is that repository's top level; a folder nested
+    /// in an unrelated repo is `NotRepo`. Paths are compared canonicalized, never as strings. Any
+    /// git or filesystem failure is `NotRepo`.
+    pub fn kind(&self) -> RepoKind {
+        let Ok(top) = self.ok("rev-parse", &["rev-parse", "--show-toplevel"]) else {
+            return RepoKind::NotRepo;
+        };
+        let (Ok(top), Ok(root)) = (std::fs::canonicalize(top), std::fs::canonicalize(&self.root)) else {
+            return RepoKind::NotRepo;
+        };
+        if top != root {
+            RepoKind::NotRepo
+        } else if self.has_remote() {
+            RepoKind::Remote
+        } else {
+            RepoKind::NoRemote
+        }
     }
 
     pub fn has_remote(&self) -> bool {
@@ -180,8 +210,9 @@ impl Git {
         self.ok("push", &["push", "--quiet"]).map(|_| true).map_err(|_| "git push rejected twice".into())
     }
 
-    /// Commit the owned paths, then push. Every failure is reported, none is fatal.
-    pub fn publish(&self, owned: &[&str], message: &str) -> Published {
+    /// Commit the owned paths, then push (unless `push` is false). Every failure is reported,
+    /// none is fatal.
+    pub fn publish(&self, owned: &[&str], message: &str, push: bool) -> Published {
         let mut out = Published::default();
         // Never stage over a conflict or into someone's operation.
         if self.busy() {
@@ -192,9 +223,11 @@ impl Git {
             Ok(c) => out.commit = c,
             Err(e) => out.errors.push(e),
         }
-        match self.push() {
-            Ok(p) => out.pushed = p,
-            Err(e) => out.errors.push(e),
+        if push {
+            match self.push() {
+                Ok(p) => out.pushed = p,
+                Err(e) => out.errors.push(e),
+            }
         }
         if out.commit.is_some() {
             // A retry's rebase rewrites our commit; report the one on the branch.
@@ -203,5 +236,44 @@ impl Git {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g(dir: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn kind_of_plain_folder_nested_repo_no_remote_and_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(Git::new(&plain).kind(), RepoKind::NotRepo);
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        g(&repo, &["config", "user.name", "Rodion"]);
+        g(&repo, &["config", "user.email", "rodion@example.com"]);
+        let nested = repo.join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(Git::new(&nested).kind(), RepoKind::NotRepo);
+
+        assert_eq!(Git::new(&repo).kind(), RepoKind::NoRemote);
+        g(&repo, &["remote", "add", "origin", "https://example.com/notes.git"]);
+        assert_eq!(Git::new(&repo).kind(), RepoKind::Remote);
+
+        // A missing folder is not a repository either.
+        assert_eq!(Git::new(&tmp.path().join("missing")).kind(), RepoKind::NotRepo);
     }
 }

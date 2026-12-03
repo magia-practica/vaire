@@ -258,6 +258,10 @@ fn harness(backfill_start: &str, batch: u32, overlap: u32) -> H {
     git(&root, &["add", "README.md"]);
     git(&root, &["commit", "-q", "-m", "init"]);
     git(&root, &["push", "-q", "-u", "origin", "main"]);
+    finish_harness(tmp, base, root, remote, backfill_start, batch, overlap)
+}
+
+fn finish_harness(tmp: tempfile::TempDir, base: PathBuf, root: PathBuf, remote: PathBuf, backfill_start: &str, batch: u32, overlap: u32) -> H {
     let cfg_path = base.join("config.toml");
     std::fs::write(
         &cfg_path,
@@ -272,6 +276,51 @@ fn harness(backfill_start: &str, batch: u32, overlap: u32) -> H {
     let cfg = load_config(&cfg_path).unwrap();
     let state_dir = base.join("state");
     H { _tmp: tmp, base, root, remote, state_dir, cfg }
+}
+
+fn temp_base() -> (tempfile::TempDir, PathBuf) {
+    git_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = if cfg!(target_os = "macos") { tmp.path().canonicalize().unwrap() } else { tmp.path().to_path_buf() };
+    (tmp, base)
+}
+
+/// The notes root is a plain folder: no git anywhere.
+fn plain_harness() -> H {
+    let (tmp, base) = temp_base();
+    let root = base.join("notes");
+    std::fs::create_dir(&root).unwrap();
+    finish_harness(tmp, base.clone(), root, base.join("remote.git"), "2026-11-01", 20, 6)
+}
+
+/// The notes root is `outer/notes`, inside an unrelated repo with one commit.
+fn nested_harness() -> H {
+    let (tmp, base) = temp_base();
+    let outer = base.join("outer");
+    std::fs::create_dir(&outer).unwrap();
+    git(&outer, &["init", "-q", "-b", "main"]);
+    git(&outer, &["config", "user.name", "Rodion"]);
+    git(&outer, &["config", "user.email", "rodion@example.com"]);
+    std::fs::write(outer.join("README.md"), "dotfiles\n").unwrap();
+    git(&outer, &["add", "README.md"]);
+    git(&outer, &["commit", "-q", "-m", "init"]);
+    let root = outer.join("notes");
+    std::fs::create_dir(&root).unwrap();
+    finish_harness(tmp, base.clone(), root, base.join("remote.git"), "2026-11-01", 20, 6)
+}
+
+/// The notes root is a repository with no remote.
+fn local_repo_harness() -> H {
+    let (tmp, base) = temp_base();
+    let root = base.join("notes");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Rodion"]);
+    git(&root, &["config", "user.email", "rodion@example.com"]);
+    std::fs::write(root.join("README.md"), "notes\n").unwrap();
+    git(&root, &["add", "README.md"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    finish_harness(tmp, base.clone(), root, base.join("remote.git"), "2026-11-01", 20, 6)
 }
 
 struct Run {
@@ -321,6 +370,7 @@ impl Run {
             not_installed: self.not_installed,
             extraction: self.mode,
             extraction_blocked: self.blocked,
+            warnings: vec![],
         }
     }
 }
@@ -825,7 +875,8 @@ fn deps_from_config_honours_enabled() {
     let cfg = load_config(&p).unwrap();
     let deps = deps_from_config(&cfg).unwrap();
     let names: Vec<SourceName> = deps.sources.iter().map(|s| s.name()).collect();
-    assert_eq!(names, vec![Granola, ClaudeMeetings]);
+    // The notes folder is not a repository with a remote, so Claude Meetings is left out.
+    assert_eq!(names, vec![Granola]);
     assert!(deps.git);
 }
 
@@ -1106,6 +1157,7 @@ fn deps_from_config_skips_uninstalled_yogurt() {
         &p,
         "notes_repo_path = \"/nonexistent/notes\"\nowner_name = \"Test Owner\"\nowner_emails = [\"owner@example.com\"]\n\
          timezone = \"America/Los_Angeles\"\n[google]\nclient_file = \"/nonexistent/client.json\"\n\
+         [sources.claude_meetings]\nenabled = false\n\
          [sources.yogurt]\nenabled = true\nmcp_path = \"/nonexistent/yogurt-mcp\"\n",
     )
     .unwrap();
@@ -1189,6 +1241,82 @@ async fn failed_pull_without_claude_meetings_still_advances() {
     let st = load_state(&h.root).unwrap();
     assert_eq!(st.last_successful_run, Some(now()));
     assert_eq!(st.backfill_cursor, Some(day(2026, 11, 1)));
+}
+
+// ------------------------------------------------------------------ optional git
+
+#[tokio::test]
+async fn plain_folder_writes_files_without_git_or_errors() {
+    let h = plain_harness();
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(rep.commit.is_none() && !rep.pushed, "{rep:?}");
+    assert!(!h.root.join(".git").exists());
+    assert_eq!(md_files(&h.root.join("meetings")).len(), 1);
+}
+
+#[tokio::test]
+async fn nested_folder_never_commits_into_the_outer_repo() {
+    let h = nested_harness();
+    let outer = h.root.parent().unwrap().to_path_buf();
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(rep.commit.is_none() && !rep.pushed, "{rep:?}");
+    assert_eq!(git(&outer, &["rev-list", "--count", "HEAD"]).trim(), "1");
+    let status = git(&outer, &["status", "--porcelain"]);
+    assert!(status.contains("?? notes/"), "{status}");
+}
+
+#[tokio::test]
+async fn repo_without_remote_commits_and_does_not_push_or_error() {
+    let h = local_repo_harness();
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(!rep.pushed, "{rep:?}");
+    let commit = rep.commit.clone().expect("committed locally");
+    assert_eq!(git(&h.root, &["rev-parse", "HEAD"]).trim(), commit);
+    assert_eq!(git(&h.root, &["rev-list", "--count", "HEAD"]).trim(), "2");
+}
+
+/// A skipped pull is not a failed one: with Claude Meetings in the run it must not hold the window.
+#[tokio::test]
+async fn plain_folder_with_claude_meetings_source_is_not_stale() {
+    let h = plain_harness();
+    let r = backfill_meetings().source(ClaudeMeetings, vec![]);
+    let rep = sync(&h, r, now(), 1).await;
+    assert!(!rep.degraded, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(load_state(&h.root).unwrap().last_successful_run, Some(now()));
+}
+
+#[test]
+fn claude_meetings_in_plain_folder_is_a_warning_not_an_error() {
+    let h = plain_harness();
+    assert!(!vaire::sync::claude_meetings_usable(&h.root));
+    let mut cfg = h.cfg.clone();
+    cfg.sources.claude_meetings.enabled = true;
+    let deps = deps_from_config(&cfg).unwrap();
+    assert!(deps.sources.iter().all(|s| s.name() != ClaudeMeetings));
+    assert_eq!(deps.not_installed, vec![ClaudeMeetings]);
+    assert_eq!(deps.warnings, vec!["claude_meetings: skipped; it needs a notes folder that is a git repository with a remote"]);
+}
+
+#[tokio::test]
+async fn deps_warnings_reach_the_report_without_errors_or_degrading() {
+    let h = plain_harness();
+    let mut deps = two_source_run("n").deps(&h);
+    deps.not_installed = vec![ClaudeMeetings];
+    deps.warnings = vec!["claude_meetings: skipped; it needs a notes folder that is a git repository with a remote".into()];
+    let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
+    assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+    assert!(rep.warnings[0].starts_with("claude_meetings: skipped"), "{:?}", rep.warnings);
+    assert!(rep.errors.is_empty() && !rep.degraded, "{rep:?}");
 }
 
 // ------------------------------------------------------------------ extraction modes
