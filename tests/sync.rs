@@ -261,7 +261,15 @@ fn harness(backfill_start: &str, batch: u32, overlap: u32) -> H {
     finish_harness(tmp, base, root, remote, backfill_start, batch, overlap)
 }
 
-fn finish_harness(tmp: tempfile::TempDir, base: PathBuf, root: PathBuf, remote: PathBuf, backfill_start: &str, batch: u32, overlap: u32) -> H {
+fn finish_harness(
+    tmp: tempfile::TempDir,
+    base: PathBuf,
+    root: PathBuf,
+    remote: PathBuf,
+    backfill_start: &str,
+    batch: u32,
+    overlap: u32,
+) -> H {
     let cfg_path = base.join("config.toml");
     std::fs::write(
         &cfg_path,
@@ -281,7 +289,11 @@ fn finish_harness(tmp: tempfile::TempDir, base: PathBuf, root: PathBuf, remote: 
 fn temp_base() -> (tempfile::TempDir, PathBuf) {
     git_env();
     let tmp = tempfile::tempdir().unwrap();
-    let base = if cfg!(target_os = "macos") { tmp.path().canonicalize().unwrap() } else { tmp.path().to_path_buf() };
+    let base = if cfg!(target_os = "macos") {
+        tmp.path().canonicalize().unwrap()
+    } else {
+        tmp.path().to_path_buf()
+    };
     (tmp, base)
 }
 
@@ -290,7 +302,15 @@ fn plain_harness() -> H {
     let (tmp, base) = temp_base();
     let root = base.join("notes");
     std::fs::create_dir(&root).unwrap();
-    finish_harness(tmp, base.clone(), root, base.join("remote.git"), "2026-11-01", 20, 6)
+    finish_harness(
+        tmp,
+        base.clone(),
+        root,
+        base.join("remote.git"),
+        "2026-11-01",
+        20,
+        6,
+    )
 }
 
 /// The notes root is `outer/notes`, inside an unrelated repo with one commit.
@@ -306,7 +326,15 @@ fn nested_harness() -> H {
     git(&outer, &["commit", "-q", "-m", "init"]);
     let root = outer.join("notes");
     std::fs::create_dir(&root).unwrap();
-    finish_harness(tmp, base.clone(), root, base.join("remote.git"), "2026-11-01", 20, 6)
+    finish_harness(
+        tmp,
+        base.clone(),
+        root,
+        base.join("remote.git"),
+        "2026-11-01",
+        20,
+        6,
+    )
 }
 
 /// The notes root is a repository with no remote.
@@ -320,7 +348,15 @@ fn local_repo_harness() -> H {
     std::fs::write(root.join("README.md"), "notes\n").unwrap();
     git(&root, &["add", "README.md"]);
     git(&root, &["commit", "-q", "-m", "init"]);
-    finish_harness(tmp, base.clone(), root, base.join("remote.git"), "2026-11-01", 20, 6)
+    finish_harness(
+        tmp,
+        base.clone(),
+        root,
+        base.join("remote.git"),
+        "2026-11-01",
+        20,
+        6,
+    )
 }
 
 struct Run {
@@ -659,7 +695,10 @@ async fn failed_fetch_is_meeting_error_not_degraded() {
     assert_eq!(rep.errors.len(), 1, "{:?}", rep.errors);
     assert!(rep.errors[0].contains("bad1"));
     assert_eq!(rep.written, 1);
-    assert_eq!(load_state(&h.root).unwrap().last_successful_run, Some(now()));
+    assert_eq!(
+        load_state(&h.root).unwrap().last_successful_run,
+        Some(now())
+    );
 }
 
 /// Carry-over 2: every fetch failed, so the source counts as unavailable.
@@ -1178,7 +1217,10 @@ async fn not_installed_source_is_not_degraded_and_backfill_advances() {
     assert_eq!(rep.per_source.get(&Yogurt), Some(&SourceStatus::NotInstalled));
     assert!(rep.warnings.iter().any(|w| w.contains("yogurt") && w.contains("not installed")), "{:?}", rep.warnings);
     assert_eq!(load_state(&h.root).unwrap().backfill_cursor, Some(day(2026, 11, 28)));
-    assert_eq!(load_state(&h.root).unwrap().last_successful_run, Some(now()));
+    assert_eq!(
+        load_state(&h.root).unwrap().last_successful_run,
+        Some(now())
+    );
 }
 
 /// Fix round 2, item 2: a final meeting whose fetch always fails is never fetched and never
@@ -1292,7 +1334,10 @@ async fn plain_folder_with_claude_meetings_source_is_not_stale() {
     let rep = sync(&h, r, now(), 1).await;
     assert!(!rep.degraded, "{rep:?}");
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
-    assert_eq!(load_state(&h.root).unwrap().last_successful_run, Some(now()));
+    assert_eq!(
+        load_state(&h.root).unwrap().last_successful_run,
+        Some(now())
+    );
 }
 
 #[test]
@@ -1307,15 +1352,33 @@ fn claude_meetings_in_plain_folder_is_a_warning_not_an_error() {
     assert_eq!(deps.warnings, vec!["claude_meetings: skipped; it needs a notes folder that is a git repository with a remote"]);
 }
 
+#[test]
+fn claude_meetings_in_remote_repo_is_kept_without_warnings() {
+    let h = harness("2026-11-01", 20, 6);
+    let mut cfg = h.cfg.clone();
+    cfg.sources.claude_meetings.enabled = true;
+    let deps = deps_from_config(&cfg).unwrap();
+    assert!(deps.sources.iter().any(|s| s.name() == ClaudeMeetings));
+    assert!(deps.warnings.is_empty(), "{:?}", deps.warnings);
+    assert!(deps.not_installed.is_empty());
+}
+
 #[tokio::test]
 async fn deps_warnings_reach_the_report_without_errors_or_degrading() {
     let h = plain_harness();
     let mut deps = two_source_run("n").deps(&h);
     deps.not_installed = vec![ClaudeMeetings];
-    deps.warnings = vec!["claude_meetings: skipped; it needs a notes folder that is a git repository with a remote".into()];
+    deps.warnings = vec![
+        "claude_meetings: skipped; it needs a notes folder that is a git repository with a remote"
+            .into(),
+    ];
     let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
     assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
-    assert!(rep.warnings[0].starts_with("claude_meetings: skipped"), "{:?}", rep.warnings);
+    assert!(
+        rep.warnings[0].starts_with("claude_meetings: skipped"),
+        "{:?}",
+        rep.warnings
+    );
     assert!(rep.errors.is_empty() && !rep.degraded, "{rep:?}");
 }
 

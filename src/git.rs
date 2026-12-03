@@ -8,6 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 pub struct Git {
     root: PathBuf,
+    program: std::ffi::OsString,
 }
 
 pub const BUSY: &str = "git: repository busy (a rebase, merge, cherry-pick or revert is in progress, or paths are unmerged); git skipped";
@@ -43,11 +44,14 @@ pub enum RepoKind {
 
 impl Git {
     pub fn new(root: &Path) -> Git {
-        Git { root: root.to_path_buf() }
+        Git {
+            root: root.to_path_buf(),
+            program: "git".into(),
+        }
     }
 
     fn run(&self, args: &[&str]) -> std::io::Result<Output> {
-        Command::new("git")
+        Command::new(&self.program)
             .args(args)
             .current_dir(&self.root)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -86,14 +90,41 @@ impl Git {
     }
 
     /// The notes root is a repository only when it is that repository's top level; a folder nested
-    /// in an unrelated repo is `NotRepo`. Paths are compared canonicalized, never as strings. Any
-    /// git or filesystem failure is `NotRepo`.
+    /// in an unrelated repo is `NotRepo`. Paths are compared canonicalized, never as strings.
+    /// If git can't tell (it won't spawn, or rev-parse fails for a reason other than "not a
+    /// repository", such as a git missing from the scheduler's PATH), a `.git` in the root means
+    /// `Remote`, so the run takes the full git path and reports git's errors instead of silently
+    /// dropping versioning. Without a `.git` it is `NotRepo`.
     pub fn kind(&self) -> RepoKind {
-        let Ok(top) = self.ok("rev-parse", &["rev-parse", "--show-toplevel"]) else {
-            return RepoKind::NotRepo;
+        let unknown = || {
+            if self.root.join(".git").exists() {
+                RepoKind::Remote
+            } else {
+                RepoKind::NotRepo
+            }
         };
-        let (Ok(top), Ok(root)) = (std::fs::canonicalize(top), std::fs::canonicalize(&self.root)) else {
-            return RepoKind::NotRepo;
+        let out = Command::new(&self.program)
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output();
+        let Ok(out) = out else { return unknown() };
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return if err.contains("not a git repository") || err.contains("work tree") {
+                RepoKind::NotRepo
+            } else {
+                unknown()
+            };
+        }
+        let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let (Ok(top), Ok(root)) = (
+            std::fs::canonicalize(top),
+            std::fs::canonicalize(&self.root),
+        ) else {
+            return unknown();
         };
         if top != root {
             RepoKind::NotRepo
@@ -250,7 +281,11 @@ mod tests {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
-        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     }
 
     #[test]
@@ -270,10 +305,30 @@ mod tests {
         assert_eq!(Git::new(&nested).kind(), RepoKind::NotRepo);
 
         assert_eq!(Git::new(&repo).kind(), RepoKind::NoRemote);
-        g(&repo, &["remote", "add", "origin", "https://example.com/notes.git"]);
+        g(
+            &repo,
+            &["remote", "add", "origin", "https://example.com/notes.git"],
+        );
         assert_eq!(Git::new(&repo).kind(), RepoKind::Remote);
 
         // A missing folder is not a repository either.
-        assert_eq!(Git::new(&tmp.path().join("missing")).kind(), RepoKind::NotRepo);
+        assert_eq!(
+            Git::new(&tmp.path().join("missing")).kind(),
+            RepoKind::NotRepo
+        );
+    }
+
+    #[test]
+    fn kind_falls_back_to_the_full_git_path_when_git_cannot_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut git = Git::new(tmp.path());
+        git.program = "vaire-no-such-git-program".into();
+        assert_eq!(git.kind(), RepoKind::NotRepo, "no .git, nothing to version");
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        assert_eq!(
+            git.kind(),
+            RepoKind::Remote,
+            "a .git means the run reports git's own errors"
+        );
     }
 }

@@ -1059,7 +1059,11 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
     // 9. Commit and push the owned paths.
     if let Some(g) = &git {
         let message = format!("vaire: {} written, {} moved ({})", report.written, report.moved, iso(now));
-        let published = g.publish(&[cfg.notes_folder.as_str(), ".vaire", "inbox"], &message, kind == Some(RepoKind::Remote));
+        let published = g.publish(
+            &[cfg.notes_folder.as_str(), ".vaire", "inbox"],
+            &message,
+            kind == Some(RepoKind::Remote),
+        );
         report.commit = published.commit;
         report.pushed = published.pushed;
         report.errors.extend(published.errors);
@@ -1068,10 +1072,22 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
 }
 
 fn fill_sources(report: &mut RunReport, r: &Run) {
+    let warned: BTreeSet<SourceName> = r
+        .deps
+        .not_installed
+        .iter()
+        .copied()
+        .filter(|s| {
+            r.deps
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{}:", s.as_str())))
+        })
+        .collect();
     for s in &r.deps.not_installed {
         report.per_source.insert(*s, SourceStatus::NotInstalled);
         // A setup warning for the source already says why it was left out.
-        if r.deps.warnings.iter().any(|w| w.starts_with(&format!("{}:", s.as_str()))) {
+        if warned.contains(s) {
             continue;
         }
         let w = format!("{} enabled but not installed; skipped", s.as_str());
