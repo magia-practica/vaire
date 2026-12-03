@@ -1,0 +1,8 @@
+{
+  "files": [
+    {"id": "short-2", "name": "Design Review - 2026/11/04 14:30 EST - Notes by Gemini", "mimeType": "application/vnd.google-apps.shortcut", "modifiedTime": "2026-11-04T20:00:00.000Z", "shortcutDetails": {"targetId": "doc1"}},
+    {"id": "doc-odd", "name": "Odd Zone - 2026/11/10 10:00 XYZ - Notes by Gemini", "mimeType": "application/vnd.google-apps.document", "modifiedTime": "2026-11-10T20:00:00.000Z"},
+    {"id": "doc-old", "name": "Old Call - 2026/09/01 10:00 PDT - Notes by Gemini", "mimeType": "application/vnd.google-apps.document", "modifiedTime": "2026-11-10T20:00:00.000Z"},
+    {"id": "doc-bad", "name": "No date in this title", "mimeType": "application/vnd.google-apps.document", "modifiedTime": "2026-11-10T20:00:00.000Z"}
+  ]
+}

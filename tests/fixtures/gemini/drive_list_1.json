@@ -1,0 +1,7 @@
+{
+  "nextPageToken": "page2",
+  "files": [
+    {"id": "doc3", "name": "Weekly Sync - 2026/11/03 09:00 PDT - Notes by Gemini", "mimeType": "application/vnd.google-apps.document", "modifiedTime": "2026-11-03T18:00:00.000Z"},
+    {"id": "short-1", "name": "Weekly Sync - 2026/11/03 09:00 PDT - Notes by Gemini", "mimeType": "application/vnd.google-apps.shortcut", "modifiedTime": "2026-11-05T10:00:00.000Z", "shortcutDetails": {"targetId": "doc3", "targetMimeType": "application/vnd.google-apps.document"}}
+  ]
+}

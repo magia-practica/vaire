@@ -1,0 +1,221 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage:
+  vaire sync [--backfill-batches N] [--config PATH]
+  vaire auth granola
+  vaire auth google [--config PATH]
+  vaire doctor [--config PATH]
+  vaire init [--config PATH] [--force]
+  vaire install-schedule [--config PATH] [--uninstall]";
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["sync", rest @ ..] => return sync(rest).await,
+        ["doctor", rest @ ..] => return doctor(rest).await,
+        ["init", rest @ ..] => return init(rest),
+        ["auth", "granola"] => auth_granola().await,
+        ["auth", "google", rest @ ..] => match config_flag(rest) {
+            Some(config) => auth_google(config).await,
+            None => return usage(),
+        },
+        ["install-schedule", rest @ ..] => match install_schedule_flags(rest) {
+            Some((uninstall, config)) => vaire::schedule::install(uninstall, config),
+            None => return usage(),
+        },
+        ["spike", "granola", out_dir] => vaire::spike::granola(&PathBuf::from(out_dir)).await,
+        ["spike", "granola-adapter"] => vaire::spike::granola_adapter(None).await,
+        ["spike", "granola-adapter", config] => vaire::spike::granola_adapter(Some(&PathBuf::from(config))).await,
+        ["spike", "gemini"] => vaire::spike::gemini(None).await,
+        ["spike", "gemini", client_file] => vaire::spike::gemini(Some(PathBuf::from(client_file))).await,
+        ["spike", "yogurt"] => vaire::spike::yogurt().await,
+        ["spike", "eventkit", from, to, out] => vaire::spike::eventkit(from, to, &PathBuf::from(out)),
+        _ => return usage(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+/// Parses `[--config PATH]`. `Some(None)` is no flag, `None` is bad arguments.
+fn config_flag(args: &[&str]) -> Option<Option<PathBuf>> {
+    match args {
+        [] => Some(None),
+        ["--config", p] => Some(Some(PathBuf::from(p))),
+        _ => None,
+    }
+}
+
+/// Parses `[--config PATH] [--uninstall]` in any order.
+fn install_schedule_flags(args: &[&str]) -> Option<(bool, Option<PathBuf>)> {
+    let (mut uninstall, mut config) = (false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--uninstall" => uninstall = true,
+            "--config" => config = Some(PathBuf::from(it.next()?)),
+            _ => return None,
+        }
+    }
+    Some((uninstall, config))
+}
+
+fn resolve_config(config: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    config.or_else(vaire::config::default_config_path).ok_or_else(|| anyhow::anyhow!("no config path"))
+}
+
+/// `vaire sync`: prints the run report as JSON. Exits 0 when the run finished (even degraded
+/// or with per-meeting errors), 1 on a fatal error, 2 on bad arguments.
+async fn sync(args: &[&str]) -> ExitCode {
+    let mut batches: u32 = 1;
+    let mut config: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match (*a, it.next()) {
+            ("--backfill-batches", Some(n)) => match n.parse() {
+                Ok(n) => batches = n,
+                Err(_) => return usage(),
+            },
+            ("--config", Some(p)) => config = Some(PathBuf::from(p)),
+            _ => return usage(),
+        }
+    }
+    let _log_guard = vaire::logging::init();
+    let run = async {
+        let path = resolve_config(config)?;
+        let cfg = vaire::config::load_config(&path)?;
+        vaire::sync::check_notes_root(&cfg)?;
+        let deps = vaire::sync::deps_from_config(&cfg)?;
+        let now = chrono::Local::now().fixed_offset();
+        vaire::sync::run(&cfg, deps, now, batches).await
+    };
+    let state_dir = vaire::sync::default_state_dir();
+    let now = chrono::Local::now().fixed_offset();
+    match run.await {
+        Ok(report) => {
+            log_report(&report);
+            notify(&vaire::notify::conditions_in_report(&report), &state_dir, now);
+            println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let text = format!("{e:#}");
+            tracing::error!(error = %text, "sync failed");
+            notify(&vaire::notify::fatal_conditions(&text), &state_dir, now);
+            eprintln!("error: {text}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn notify(conds: &[vaire::notify::Condition], state_dir: &std::path::Path, now: chrono::DateTime<chrono::FixedOffset>) {
+    vaire::notify::notify_due(conds, state_dir, now, &mut vaire::notify::desktop);
+}
+
+/// Counts, keys, source names and content-free errors only.
+fn log_report(r: &vaire::sync::RunReport) {
+    tracing::info!(
+        written = r.written,
+        moved = r.moved,
+        unchanged = r.unchanged,
+        skipped_final = r.skipped_final,
+        skipped_live_edit = r.skipped_live_edit,
+        errors = r.errors.len(),
+        warnings = r.warnings.len(),
+        degraded = r.degraded,
+        committed = r.commit.is_some(),
+        pushed = r.pushed,
+        another_run_active = r.another_run_active,
+        "sync finished"
+    );
+    for (s, st) in &r.per_source {
+        tracing::info!(source = s.as_str(), status = ?st, "source");
+    }
+    for (s, why) in &r.unavailable {
+        tracing::warn!(source = s.as_str(), reason = %why, "source unavailable");
+    }
+    for e in &r.errors {
+        tracing::warn!(error = %e, "run error");
+    }
+    for w in &r.warnings {
+        tracing::warn!(warning = %w, "run warning");
+    }
+}
+
+async fn doctor(args: &[&str]) -> ExitCode {
+    let Some(config) = config_flag(args) else { return usage() };
+    let path = match resolve_config(config) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut failed = false;
+    vaire::doctor::run(&path, &mut |c| {
+        failed |= c.level == vaire::doctor::Level::Fail;
+        println!("{c}");
+    })
+    .await;
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+fn init(args: &[&str]) -> ExitCode {
+    let mut config = None;
+    let mut force = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--force" => force = true,
+            "--config" => match it.next() {
+                Some(p) => config = Some(PathBuf::from(p)),
+                None => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    let result = resolve_config(config).and_then(|path| {
+        vaire::init::write_template(&path, force)?;
+        println!("wrote {}; fill in owner_name, owner_emails and notes_repo_path, then run `vaire doctor`", path.display());
+        Ok(())
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn auth_granola() -> anyhow::Result<()> {
+    vaire::auth::granola::sign_in().await?;
+    println!("Granola: signed in");
+    Ok(())
+}
+
+async fn auth_google(config: Option<PathBuf>) -> anyhow::Result<()> {
+    // The config is optional here: with none, the default client file location is used.
+    let from_config = match config.or_else(vaire::config::default_config_path) {
+        Some(p) if p.exists() => vaire::config::load_config(&p)?.google.client_file,
+        _ => None,
+    };
+    let file = from_config
+        .or_else(vaire::auth::google::default_client_file)
+        .ok_or_else(|| anyhow::anyhow!("no Google client file location; set google.client_file in the config"))?;
+    vaire::auth::google::sign_in(&file).await?;
+    println!("Google: signed in");
+    Ok(())
+}

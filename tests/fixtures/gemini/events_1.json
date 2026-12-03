@@ -1,0 +1,35 @@
+{
+  "nextPageToken": "ev2",
+  "items": [
+    {
+      "id": "abc123_20261103T160000Z",
+      "status": "confirmed",
+      "summary": "Weekly Sync",
+      "start": {"dateTime": "2026-11-03T09:00:00-07:00"},
+      "end": {"dateTime": "2026-11-03T09:30:00-07:00"},
+      "organizer": {"email": "sam@example.com", "displayName": "Sam Rivera"},
+      "attendees": [
+        {"email": "sam@example.com", "displayName": "Sam Rivera", "responseStatus": "accepted", "organizer": true},
+        {"email": "rodion@example.com", "displayName": "Rodion Raskolnikov", "responseStatus": "tentative", "self": true},
+        {"email": "pat@example.com", "responseStatus": "needsAction"}
+      ],
+      "conferenceData": {"entryPoints": [
+        {"entryPointType": "phone", "uri": "tel:+15550100"},
+        {"entryPointType": "video", "uri": "https://meet.example.com/abc-defg-hij"}
+      ]},
+      "attachments": [
+        {"title": "Weekly Sync - 2026/11/03 09:00 PST - Notes by Gemini", "fileUrl": "https://docs.google.com/document/d/doc3/edit?usp=drive_web"},
+        {"title": "Agenda", "fileUrl": "https://docs.google.com/document/d/agenda/edit"}
+      ]
+    },
+    {
+      "id": "allday1_20261130",
+      "summary": "Offsite",
+      "start": {"date": "2026-11-30"},
+      "end": {"date": "2026-12-01"},
+      "hangoutLink": "https://meet.google.com/xyz-abcd-efg",
+      "attendees": [{"email": "rodion@example.com", "responseStatus": "declined", "self": true}]
+    },
+    {"id": "gone1", "status": "cancelled", "start": {"dateTime": "2026-11-03T10:00:00-07:00"}, "end": {"dateTime": "2026-11-03T10:30:00-07:00"}}
+  ]
+}

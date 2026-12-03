@@ -1,0 +1,10 @@
+{
+  "items": [
+    {
+      "id": "solo1",
+      "start": {"dateTime": "2026-11-04T08:00:00Z"},
+      "end": {"dateTime": "2026-11-04T08:15:00Z"},
+      "organizer": {"email": "rodion@example.com", "self": true}
+    }
+  ]
+}

@@ -1,0 +1,122 @@
+name: ci
+
+# Pull requests run on GitHub-hosted runners only: this repo is public, so a
+# pull request can come from anyone, and its code must never reach the org's
+# persistent self-hosted machines. Pushes to main and manual runs use the
+# self-hosted macOS and Windows runners (Linux stays GitHub-hosted).
+# The real guard is the org runner group, which should only admit this
+# workflow on refs/heads/main; the choice below keeps PRs off it anyway.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its run in progress. Runs on main are
+# grouped by commit, so every merge is checked.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Less debug info: smaller target dir and cache, faster links.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # Use stable without changing the runner user's rustup default, which other
+  # repos' jobs on the same self-hosted machines rely on.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  test:
+    name: test (${{ matrix.os.name }})
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && matrix.os.hosted || matrix.os.self) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: ubuntu, hosted: '"ubuntu-latest"', self: '"ubuntu-latest"' }
+          - { name: macos, hosted: '"macos-latest"', self: '["self-hosted","macOS","ARM64"]' }
+          - { name: windows, hosted: '"windows-latest"', self: '["self-hosted","Windows","X64"]' }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Self-hosted Windows: put the runner user's Cargo bin on PATH explicitly
+      # instead of relying on the runner's .path file.
+      - name: Put Cargo on PATH (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo_bin="${CARGO_HOME:-$USERPROFILE\\.cargo}\\bin"   # Windows-style path for GITHUB_PATH
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+
+      # GitHub-hosted only. Pull requests restore main's cache but never write
+      # one. The self-hosted runners skip it: they keep ~/.cargo on disk, and
+      # its post-job cleanup prunes the ~/.cargo/registry that other jobs on
+      # the same machine may be compiling from.
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Self-hosted only: keep the build output between runs so only what
+      # changed is recompiled. actions/checkout's `git clean -ffdx` deletes
+      # ./target, so it lives beside the checkout instead, one per runner.
+      # It is wiped when it grows past 10 GiB.
+      - name: Keep build output between runs (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          dir="$RUNNER_WORKSPACE/ci-target"
+          sh_dir="$dir"
+          if [ "$RUNNER_OS" = Windows ]; then
+            sh_dir="$(cygpath -u "$dir")"
+            dir="$(cygpath -w "$dir")"
+          fi
+          if [ -d "$sh_dir" ]; then
+            kb="$(du -sk "$sh_dir" | cut -f1)"
+            echo "build output: $((kb / 1024)) MiB in $dir"
+            if [ "$kb" -gt $((10 * 1024 * 1024)) ]; then
+              echo "over 10 GiB; starting from scratch"
+              rm -rf "$sh_dir"
+            fi
+          fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+
+      # Windows: link with the toolchain's bundled rust-lld instead of MSVC's
+      # link.exe; much faster across the test binaries.
+      - name: Link with rust-lld (Windows)
+        if: runner.os == 'Windows'
+        run: echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe" >> "$GITHUB_ENV"
+
+      # Some tests launch Python fake MCP servers (python3, falling back to
+      # python). The self-hosted Mac has only Apple's Python 3.9 and the
+      # Windows box has none, and actions/setup-python's macOS installer
+      # insists on /Users/runner/hostedtoolcache. uv downloads Python into the
+      # runner user's home and puts a venv's python on PATH.
+      - uses: astral-sh/setup-uv@v10.3.3 # no floating v10 tag is published
+        with:
+          python-version: "3.12"
+          activate-environment: true
+
+      - name: Python for the test fakes
+        run: |
+          command -v python3 || command -v python
+          python --version
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked

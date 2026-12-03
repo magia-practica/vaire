@@ -1,0 +1,13 @@
+{
+  "action_items": [
+    {"text": "Draft the beta announcement", "owner_name": "Rodion Raskolnikov", "owner_email": "rodion.raskolnikov@example.com", "due": "2026-12-09", "sources": ["granola", "gemini"]},
+    {"text": "Send the revised pricing sheet", "owner_name": "Bob Sample", "owner_email": "bob.sample@example.com", "due": null, "sources": ["granola", "gemini"]},
+    {"text": "Confirm the venue", "owner_name": null, "owner_email": null, "due": null, "sources": ["gemini"]}
+  ],
+  "decisions": [
+    {"text": "Ship the beta on the new date", "sources": ["granola"]}
+  ],
+  "deadlines": [
+    {"date": "2026-12-15", "text": "Beta launch", "sources": ["granola", "gemini"]}
+  ]
+}

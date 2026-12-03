@@ -1,0 +1,9 @@
+<pagination completion_status="complete" has_more="false" total_count="3" />
+
+<meetings_data count="1" from="2026-11-25T00:00:00-08:00" connected_user_email="owner@example.com" flag_defaults="captured_by_me=true listed_as_participant=true is_workspace_visible=false" url_template="https://notes.example.test/d/{id}?utm_source=mcp" workspace_name="Example Workspace">
+<meeting id="not_CCC333" title="Standup" meeting_at="2026-11-29T09:00:00-08:00" created_at="2026-11-29T09:01:00-08:00" updated_at="2026-11-29T09:30:00-08:00" organizer="owner@example.com">
+<known_participants>
+owner@example.com
+</known_participants>
+</meeting>
+</meetings_data>

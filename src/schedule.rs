@@ -1,0 +1,696 @@
+//! `vaire install-schedule`: an hourly run through launchd (macOS), a systemd user timer
+//! (Linux) or Task Scheduler (Windows). The generated files and arguments are pure functions
+//! so they are unit-tested; only `install` touches the system.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{bail, Context, Result};
+
+pub const LABEL: &str = "io.github.codefriar.vaire";
+pub const INTERVAL_SECS: u32 = 3600;
+const TASK_NAME: &str = "vaire";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// launchd and systemd start jobs with a minimal PATH; `git` and `claude` must still be found.
+pub fn launchd_path_env(home: &Path) -> String {
+    format!("{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", home.display())
+}
+
+/// `launchd_path_env` with the directory of the resolved extraction runner in front (it also
+/// supplies `node` for nvm-style shims).
+pub fn path_env_with(base: &str, runner_dir: Option<&Path>) -> String {
+    match runner_dir {
+        Some(d) if !base.split(':').any(|x| Path::new(x) == d) => format!("{}:{base}", d.display()),
+        _ => base.to_string(),
+    }
+}
+
+/// The extraction runner as an absolute path: an absolute runner as-is, else the first match
+/// on `path_var` (the interactive PATH).
+pub fn resolve_runner(runner: &str, path_var: Option<&std::ffi::OsStr>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let p = Path::new(runner);
+    if p.is_absolute() {
+        return is_file(p).then(|| p.to_path_buf());
+    }
+    if p.components().count() != 1 {
+        return None;
+    }
+    let names: Vec<String> = if cfg!(target_os = "windows") { vec![format!("{runner}.exe"), runner.to_string()] } else { vec![runner.to_string()] };
+    std::env::split_paths(path_var?).flat_map(|d| names.iter().map(move |n| d.join(n)).collect::<Vec<_>>()).find(|c| is_file(c))
+}
+
+/// The PATH baked into an installed plist.
+pub fn plist_path_env(xml: &str) -> Option<String> {
+    let rest = &xml[xml.find("<key>PATH</key>")?..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")? + start;
+    Some(rest[start..end].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+pub fn plist_path() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+}
+
+pub struct Launchctl {
+    pub ok: bool,
+    /// stderr, only inspected for the I/O-error retry; never logged.
+    pub text: String,
+}
+
+/// Re-installs a launch agent: bootout, wait until the service is gone, bootstrap with retries
+/// on the transient I/O error. `run` executes `launchctl <args>`; `sleep` waits.
+pub fn reload_agent(
+    run: &mut dyn FnMut(&[&str]) -> Launchctl,
+    sleep: &mut dyn FnMut(std::time::Duration),
+    domain: &str,
+    plist: &str,
+) -> Result<()> {
+    use std::time::Duration;
+    let target = format!("{domain}/{LABEL}");
+    // "Not loaded" is the normal case on a first install, so a failed bootout is ignored.
+    run(&["bootout", &target]);
+    // bootout returns before the service is gone; bootstrapping too early fails with an I/O error.
+    for _ in 0..20 {
+        if !run(&["print", &target]).ok {
+            break;
+        }
+        sleep(Duration::from_millis(250));
+    }
+    for attempt in 0..4 {
+        let r = run(&["bootstrap", domain, plist]);
+        if r.ok {
+            return Ok(());
+        }
+        let io_error = r.text.contains("Input/output error") || r.text.contains("Bootstrap failed: 5");
+        if !io_error || attempt == 3 {
+            bail!("launchctl bootstrap failed");
+        }
+        sleep(Duration::from_millis(500));
+    }
+    unreachable!("the loop returns or bails on its last attempt")
+}
+
+pub fn launchd_plist(exe: &Path, log_dir: &Path, path_env: &str, config: Option<&Path>) -> String {
+    let config_args = config.map_or(String::new(), |c| format!("\n        <string>--config</string>\n        <string>{}</string>", xml_escape(&c.to_string_lossy())));
+    let exe = xml_escape(&exe.to_string_lossy());
+    let out = xml_escape(&log_dir.join("launchd.out.log").to_string_lossy());
+    let err = xml_escape(&log_dir.join("launchd.err.log").to_string_lossy());
+    let path = xml_escape(path_env);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>sync</string>{config_args}
+    </array>
+    <key>StartInterval</key>
+    <integer>{INTERVAL_SECS}</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>{out}</string>
+    <key>StandardErrorPath</key>
+    <string>{err}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{path}</string>
+    </dict>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// systemd quoting for one `ExecStart` word.
+fn systemd_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
+}
+
+fn systemd_path(runner_dir: Option<&Path>) -> String {
+    let base = "%h/.local/bin:/usr/local/bin:/usr/bin:/bin";
+    match runner_dir {
+        Some(d) if !base.split(':').any(|x| Path::new(x) == d) => format!("{}:{base}", d.display().to_string().replace('%', "%%")),
+        _ => base.to_string(),
+    }
+}
+
+pub fn systemd_units(exe: &Path, runner_dir: Option<&Path>, config: Option<&Path>) -> (String, String) {
+    let service = format!(
+        "[Unit]\nDescription=Vairë meeting notes sync\n\n[Service]\nType=oneshot\nEnvironment=PATH={}\nExecStart={} sync{}\n",
+        systemd_path(runner_dir),
+        systemd_quote(&exe.to_string_lossy()),
+        config.map_or(String::new(), |c| format!(" --config {}", systemd_quote(&c.to_string_lossy())))
+    );
+    let timer = "[Unit]\nDescription=Run the Vairë meeting notes sync hourly\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\nUnit=vaire.service\n\n[Install]\nWantedBy=timers.target\n".to_string();
+    (service, timer)
+}
+
+/// The Windows task's command-line arguments: `sync`, plus `--config "<path>"` when baked in.
+fn task_arguments(config: Option<&Path>) -> String {
+    match config {
+        Some(c) => format!("sync --config \"{}\"", c.display()),
+        None => "sync".to_string(),
+    }
+}
+
+/// Plain `schtasks /Create`; Task Scheduler cannot set "start when available" this way, so
+/// [`schtasks_xml`] is tried first and these arguments are the fallback.
+pub fn schtasks_args(exe: &Path, config: Option<&Path>) -> Vec<String> {
+    ["/Create", "/SC", "HOURLY", "/TN", TASK_NAME, "/TR"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([format!("\"{}\" {}", exe.display(), task_arguments(config)), "/F".to_string()])
+        .collect()
+}
+
+/// The task definition with "start when available" (run a missed hour when the PC wakes).
+pub fn schtasks_xml(exe: &Path, config: Option<&Path>) -> String {
+    let exe = xml_escape(&exe.to_string_lossy());
+    let args = xml_escape(&task_arguments(config));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT1H</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// The `vaire` executable inside the installed Vaire.app. EventKit calendar permission is
+/// granted to the signed bundle, so the schedule must run the bundle's binary.
+pub fn resolve_app_exe(current: &Path, home: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Result<PathBuf> {
+    let comps: Vec<_> = current.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let in_bundle = comps.windows(3).any(|w| w[0].ends_with(".app") && w[1] == "Contents" && w[2] == "MacOS");
+    if in_bundle {
+        return Ok(current.to_path_buf());
+    }
+    let mut candidates = vec![PathBuf::from("/Applications/Vaire.app/Contents/MacOS/vaire")];
+    if let Some(h) = home {
+        candidates.push(h.join("Applications/Vaire.app/Contents/MacOS/vaire"));
+    }
+    candidates
+        .into_iter()
+        .find(|c| is_file(c))
+        .context("Vaire.app is not installed: build it with scripts/build-macos-app.sh, copy target/Vaire.app to /Applications (or ~/Applications), and run `install-schedule` again (calendar access only works from the signed app bundle)")
+}
+
+fn status(program: &str, args: &[&str]) -> Result<bool> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .with_context(|| format!("could not run {program}"))
+}
+
+fn require(program: &str, args: &[&str], what: &str) -> Result<()> {
+    if status(program, args)? { Ok(()) } else { bail!("{what} failed") }
+}
+
+/// The config the schedule is installed for. It must load: the runner comes from it, and an
+/// unreadable config would make every scheduled run fail. The second value is the explicit
+/// `--config` path to bake into the job (None when the default location is used).
+pub fn load_for_install(explicit: Option<PathBuf>, default: Option<PathBuf>) -> Result<(crate::config::Config, Option<PathBuf>)> {
+    use crate::config::ConfigError;
+    let (path, baked) = match explicit {
+        Some(p) => (p.clone(), Some(p)),
+        None => (default.context("no config path")?, None),
+    };
+    match crate::config::load_config(&path) {
+        Ok(c) => Ok((c, baked)),
+        Err(ConfigError::Read { source, .. }) if baked.is_none() && source.kind() == std::io::ErrorKind::NotFound => {
+            bail!("no config at {}; run `vaire init` first", path.display())
+        }
+        Err(ConfigError::Read { .. }) => bail!("cannot read the config at {}", path.display()),
+        Err(ConfigError::Parse { .. }) => bail!("the config at {} is not valid TOML; run `vaire doctor`", path.display()),
+        Err(e) => bail!("{e}"),
+    }
+}
+
+pub fn absolute_config(p: &Path) -> Result<PathBuf> {
+    std::path::absolute(p).with_context(|| format!("cannot make {} absolute", p.display()))
+}
+
+/// The directory of the extraction runner, resolved against the interactive PATH. The scheduled
+/// job gets a fixed PATH, so this directory is baked into it. A config that cannot be read means
+/// the default runner, `claude`.
+fn runner_dir(cfg: &crate::config::Config) -> Option<PathBuf> {
+    let runner = &cfg.extraction.runner;
+    let found = resolve_runner(runner, std::env::var_os("PATH").as_deref(), &|p| p.is_file());
+    if found.is_none() {
+        eprintln!("warning: extraction runner `{runner}` was not found on PATH; scheduled runs will fail until it is installed or extraction.runner is an absolute path");
+    }
+    found.and_then(|f| f.parent().map(Path::to_path_buf))
+}
+
+/// What a (re)install is for: the loaded config and the absolute `--config` path to bake in.
+struct Plan {
+    cfg: crate::config::Config,
+    baked: Option<PathBuf>,
+}
+
+fn plan(config: Option<PathBuf>) -> Result<Plan> {
+    let (cfg, baked) = load_for_install(config, crate::config::default_config_path())?;
+    let baked = baked.map(|p| absolute_config(&p)).transpose()?;
+    Ok(Plan { cfg, baked })
+}
+
+pub fn install(uninstall: bool, config: Option<PathBuf>) -> Result<()> {
+    let plan = if uninstall { None } else { Some(plan(config)?) };
+    if cfg!(target_os = "macos") {
+        install_macos(plan)
+    } else if cfg!(target_os = "windows") {
+        install_windows(plan)
+    } else {
+        install_linux(plan)
+    }
+}
+
+fn home() -> Result<PathBuf> {
+    dirs::home_dir().context("cannot find the home directory")
+}
+
+fn install_macos(plan: Option<Plan>) -> Result<()> {
+    let home = home()?;
+    let plist = plist_path().context("cannot find the home directory")?;
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().context("could not run id")?.stdout)?.trim().to_string();
+    let domain = format!("gui/{uid}");
+    let target = format!("{domain}/{LABEL}");
+    let Some(plan) = plan else {
+        let _ = status("launchctl", &["bootout", &target]);
+        match std::fs::remove_file(&plist) {
+            Ok(()) => println!("removed {}", plist.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("no schedule installed"),
+            Err(e) => return Err(e).with_context(|| format!("cannot remove {}", plist.display())),
+        }
+        return Ok(());
+    };
+    let current = std::env::current_exe().context("cannot find the running executable")?;
+    let exe = resolve_app_exe(&current, Some(&home), &|p| p.is_file())?;
+    let log_dir = crate::logging::log_dir().context("cannot find the log directory")?;
+    std::fs::create_dir_all(&log_dir).with_context(|| format!("cannot create {}", log_dir.display()))?;
+    let agents = plist.parent().expect("plist has a parent");
+    std::fs::create_dir_all(agents).with_context(|| format!("cannot create {}", agents.display()))?;
+    let path_env = path_env_with(&launchd_path_env(&home), runner_dir(&plan.cfg).as_deref());
+    std::fs::write(&plist, launchd_plist(&exe, &log_dir, &path_env, plan.baked.as_deref()))
+        .with_context(|| format!("cannot write {}", plist.display()))?;
+    let mut run = |args: &[&str]| match Command::new("launchctl").args(args).stdin(Stdio::null()).output() {
+        Ok(o) => Launchctl { ok: o.status.success(), text: String::from_utf8_lossy(&o.stderr).into_owned() },
+        Err(_) => Launchctl { ok: false, text: String::new() },
+    };
+    reload_agent(&mut run, &mut std::thread::sleep, &domain, &plist.to_string_lossy())?;
+    println!("installed {} (runs {} sync hourly)", plist.display(), exe.display());
+    Ok(())
+}
+
+fn install_linux(plan: Option<Plan>) -> Result<()> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
+    let dir = config.join("systemd/user");
+    let (service, timer) = (dir.join("vaire.service"), dir.join("vaire.timer"));
+    let Some(plan) = plan else {
+        let _ = status("systemctl", &["--user", "disable", "--now", "vaire.timer"]);
+        for f in [&service, &timer] {
+            match std::fs::remove_file(f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("cannot remove {}", f.display())),
+            }
+        }
+        let _ = status("systemctl", &["--user", "daemon-reload"]);
+        println!("removed the vaire systemd timer");
+        return Ok(());
+    };
+    let exe = std::env::current_exe().context("cannot find the running executable")?;
+    let (s, t) = systemd_units(&exe, runner_dir(&plan.cfg).as_deref(), plan.baked.as_deref());
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::write(&service, s).with_context(|| format!("cannot write {}", service.display()))?;
+    std::fs::write(&timer, t).with_context(|| format!("cannot write {}", timer.display()))?;
+    require("systemctl", &["--user", "daemon-reload"], "systemctl daemon-reload")?;
+    require("systemctl", &["--user", "enable", "--now", "vaire.timer"], "systemctl enable")?;
+    println!("installed {} and {}", service.display(), timer.display());
+    Ok(())
+}
+
+fn install_windows(plan: Option<Plan>) -> Result<()> {
+    let Some(plan) = plan else {
+        let _ = status("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"]);
+        println!("removed the vaire scheduled task");
+        return Ok(());
+    };
+    let exe = std::env::current_exe().context("cannot find the running executable")?;
+    // The XML route sets "start when available". schtasks wants UTF-16 with a byte order mark.
+    let file = std::env::temp_dir().join("vaire-task.xml");
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(schtasks_xml(&exe, plan.baked.as_deref()).encode_utf16().flat_map(u16::to_le_bytes));
+    std::fs::write(&file, bytes).with_context(|| format!("cannot write {}", file.display()))?;
+    let xml_ok = status("schtasks", &["/Create", "/TN", TASK_NAME, "/XML", &file.to_string_lossy(), "/F"]).unwrap_or(false);
+    let _ = std::fs::remove_file(&file);
+    if xml_ok {
+        println!("installed the vaire scheduled task (hourly, starts when available)");
+        return Ok(());
+    }
+    let args = schtasks_args(&exe, plan.baked.as_deref());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    require("schtasks", &args, "schtasks /Create")?;
+    println!("installed the vaire scheduled task (hourly; could not set start-when-available)");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn well_formed(xml: &str) {
+        let mut r = quick_xml::Reader::from_str(xml);
+        loop {
+            match r.read_event().unwrap() {
+                quick_xml::events::Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    // launchd plists are only generated on macOS; the log paths use the host's separator.
+    #[cfg(unix)]
+    #[test]
+    fn launchd_plist_contents() {
+        let exe = Path::new("/Applications/Vaire.app/Contents/MacOS/vaire");
+        let xml = launchd_plist(exe, Path::new("/Users/k/Library/Logs/vaire"), "/usr/bin:/bin", None);
+        well_formed(&xml);
+        assert!(xml.contains("<key>Label</key>\n    <string>io.github.codefriar.vaire</string>"), "{xml}");
+        assert!(xml.contains(
+            "<key>ProgramArguments</key>\n    <array>\n        <string>/Applications/Vaire.app/Contents/MacOS/vaire</string>\n        <string>sync</string>\n    </array>"
+        ), "{xml}");
+        assert!(xml.contains("<key>StartInterval</key>\n    <integer>3600</integer>"));
+        assert!(xml.contains("<key>RunAtLoad</key>\n    <false/>"));
+        assert!(xml.contains("<key>StandardOutPath</key>\n    <string>/Users/k/Library/Logs/vaire/launchd.out.log</string>"));
+        assert!(xml.contains("<key>StandardErrorPath</key>\n    <string>/Users/k/Library/Logs/vaire/launchd.err.log</string>"));
+        assert!(xml.contains("<key>PATH</key>\n        <string>/usr/bin:/bin</string>"));
+    }
+
+    #[test]
+    fn launchd_plist_escapes_paths() {
+        let xml = launchd_plist(Path::new("/A&B/<x>/vaire"), Path::new("/l"), "/p", None);
+        well_formed(&xml);
+        assert!(xml.contains("/A&amp;B/&lt;x&gt;/vaire"), "{xml}");
+    }
+
+    #[test]
+    fn launchd_path_includes_user_and_homebrew_bins() {
+        let p = launchd_path_env(Path::new("/Users/k"));
+        assert!(p.starts_with("/Users/k/.local/bin:"), "{p}");
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            assert!(p.split(':').any(|x| x == d), "{p}");
+        }
+    }
+
+    #[test]
+    fn systemd_units_contents() {
+        let (service, timer) = systemd_units(Path::new("/home/k/bin/vaire"), None, None);
+        assert!(service.contains("[Service]\nType=oneshot\n"), "{service}");
+        assert!(service.contains("ExecStart=\"/home/k/bin/vaire\" sync\n"), "{service}");
+        assert!(service.contains("Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"), "{service}");
+        assert!(timer.contains("[Timer]\nOnCalendar=hourly\nPersistent=true\n"), "{timer}");
+        assert!(timer.contains("Unit=vaire.service\n"));
+        assert!(timer.contains("[Install]\nWantedBy=timers.target\n"));
+    }
+
+    #[test]
+    fn systemd_units_quote_odd_paths() {
+        let (service, _) = systemd_units(Path::new("/home/k/my \"bin\"/vaire"), None, None);
+        assert!(service.contains("ExecStart=\"/home/k/my \\\"bin\\\"/vaire\" sync\n"), "{service}");
+    }
+
+    #[test]
+    fn schtasks_args() {
+        let a = super::schtasks_args(Path::new(r"C:\Program Files\Vaire\vaire.exe"), None);
+        assert_eq!(
+            a,
+            ["/Create", "/SC", "HOURLY", "/TN", "vaire", "/TR", r#""C:\Program Files\Vaire\vaire.exe" sync"#, "/F"]
+        );
+    }
+
+    #[test]
+    fn schtasks_xml_starts_when_available() {
+        let xml = schtasks_xml(Path::new(r"C:\Program Files\Vaire\vaire.exe"), None);
+        well_formed(&xml);
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<Interval>PT1H</Interval>"));
+        assert!(xml.contains(r"<Command>C:\Program Files\Vaire\vaire.exe</Command>"));
+        assert!(xml.contains("<Arguments>sync</Arguments>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT1H</ExecutionTimeLimit>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+    }
+
+    #[test]
+    fn app_exe_inside_a_bundle_is_used_as_is() {
+        let cur = Path::new("/Users/k/dev/Vaire.app/Contents/MacOS/vaire");
+        let r = resolve_app_exe(cur, Some(Path::new("/Users/k")), &|_| false).unwrap();
+        assert_eq!(r, cur);
+    }
+
+    #[test]
+    fn app_exe_outside_a_bundle_prefers_system_applications() {
+        let cur = Path::new("/Users/k/src/vaire/target/release/vaire");
+        let sys = PathBuf::from("/Applications/Vaire.app/Contents/MacOS/vaire");
+        let user = PathBuf::from("/Users/k/Applications/Vaire.app/Contents/MacOS/vaire");
+        let both = |p: &Path| p == sys || p == user;
+        assert_eq!(resolve_app_exe(cur, Some(Path::new("/Users/k")), &both).unwrap(), sys);
+        let only_user = |p: &Path| p == user;
+        assert_eq!(resolve_app_exe(cur, Some(Path::new("/Users/k")), &only_user).unwrap(), user);
+    }
+
+    #[test]
+    fn app_exe_missing_says_how_to_build_it() {
+        let cur = Path::new("/Users/k/src/vaire/target/release/vaire");
+        let e = resolve_app_exe(cur, Some(Path::new("/Users/k")), &|_| false).unwrap_err().to_string();
+        assert!(e.contains("scripts/build-macos-app.sh") && e.contains("/Applications"), "{e}");
+    }
+
+    #[test]
+    fn systemd_path_gets_the_runner_dir_first() {
+        let (service, _) = systemd_units(Path::new("/v"), Some(Path::new("/home/k/.nvm/bin")), None);
+        assert!(service.contains("Environment=PATH=/home/k/.nvm/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"), "{service}");
+    }
+
+    #[test]
+    fn path_env_prepends_the_runner_dir_once() {
+        let base = launchd_path_env(Path::new("/Users/k"));
+        let p = path_env_with(&base, Some(Path::new("/Users/k/.nvm/v22/bin")));
+        assert!(p.starts_with("/Users/k/.nvm/v22/bin:/Users/k/.local/bin:"), "{p}");
+        // Already on the path: unchanged. No runner dir: unchanged.
+        assert_eq!(path_env_with(&base, Some(Path::new("/opt/homebrew/bin"))), base);
+        assert_eq!(path_env_with(&base, None), base);
+    }
+
+    #[test]
+    fn runner_resolution() {
+        // Absolute paths and PATH separators in the host's form.
+        let abs = |p: &str| if cfg!(windows) { PathBuf::from(format!("C:{p}")) } else { PathBuf::from(p) };
+        let bin = abs("/n/bin");
+        let runner = abs("/abs/runner");
+        let present = |p: &Path| p == bin.join("claude") || p == runner;
+        let path = std::env::join_paths([abs("/usr/bin"), bin.clone()]).unwrap();
+        assert_eq!(resolve_runner("claude", Some(&path), &present), Some(bin.join("claude")));
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        assert_eq!(resolve_runner(&s(&runner), None, &present), Some(runner.clone()));
+        assert_eq!(resolve_runner(&s(&abs("/abs/missing")), Some(&path), &present), None);
+        assert_eq!(resolve_runner("nope", Some(&path), &present), None);
+        assert_eq!(resolve_runner("claude", None, &present), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runner_resolution_prefers_the_exe_on_windows() {
+        let bin = PathBuf::from(r"C:\n\bin");
+        let present = |p: &Path| p == bin.join("claude.exe") || p == bin.join("claude");
+        let path = std::env::join_paths([bin.clone()]).unwrap();
+        assert_eq!(resolve_runner("claude", Some(&path), &present), Some(bin.join("claude.exe")));
+    }
+
+    #[test]
+    fn plist_path_round_trips() {
+        let xml = launchd_plist(Path::new("/e"), Path::new("/l"), "/a&b:/c", None);
+        assert_eq!(plist_path_env(&xml).as_deref(), Some("/a&b:/c"));
+        assert_eq!(plist_path_env("<plist/>"), None);
+    }
+
+    /// Fake launchctl: `print` succeeds `loaded_polls` times, then fails (service gone);
+    /// `bootstrap` fails with an I/O error `io_failures` times, then succeeds.
+    fn run_reload(loaded_polls: usize, io_failures: usize, other_failure: bool) -> (Result<()>, Vec<String>, usize) {
+        let mut log: Vec<String> = Vec::new();
+        let (mut polls, mut fails) = (loaded_polls, io_failures);
+        let mut slept = 0usize;
+        let r = {
+            let mut run = |a: &[&str]| {
+                log.push(a[0].to_string());
+                match a[0] {
+                    "bootout" => Launchctl { ok: true, text: String::new() },
+                    "print" if polls > 0 => {
+                        polls -= 1;
+                        Launchctl { ok: true, text: String::new() }
+                    }
+                    "print" => Launchctl { ok: false, text: "Could not find service".into() },
+                    "bootstrap" if other_failure => Launchctl { ok: false, text: "Bootstrap failed: 125: Domain does not support specified action".into() },
+                    "bootstrap" if fails > 0 => {
+                        fails -= 1;
+                        Launchctl { ok: false, text: "Bootstrap failed: 5: Input/output error".into() }
+                    }
+                    "bootstrap" => Launchctl { ok: true, text: String::new() },
+                    _ => unreachable!(),
+                }
+            };
+            reload_agent(&mut run, &mut |_| slept += 1, "gui/501", "/p.plist")
+        };
+        (r, log, slept)
+    }
+
+    #[test]
+    fn reload_waits_for_the_service_to_go_then_bootstraps() {
+        let (r, log, slept) = run_reload(3, 0, false);
+        r.unwrap();
+        assert_eq!(log, ["bootout", "print", "print", "print", "print", "bootstrap"]);
+        assert_eq!(slept, 3);
+    }
+
+    #[test]
+    fn reload_gives_up_waiting_after_about_5_seconds_and_still_bootstraps() {
+        let (r, log, slept) = run_reload(1000, 0, false);
+        r.unwrap();
+        assert_eq!(log.iter().filter(|c| *c == "print").count(), 20);
+        assert_eq!(slept, 20); // 20 x 250 ms
+        assert_eq!(log.last().unwrap(), "bootstrap");
+    }
+
+    #[test]
+    fn reload_retries_io_errors_up_to_3_times() {
+        let (r, log, _) = run_reload(0, 2, false);
+        r.unwrap();
+        assert_eq!(log.iter().filter(|c| *c == "bootstrap").count(), 3);
+        let (r, log, _) = run_reload(0, 3, false);
+        r.unwrap();
+        assert_eq!(log.iter().filter(|c| *c == "bootstrap").count(), 4);
+        let (r, log, _) = run_reload(0, 4, false);
+        assert!(r.is_err());
+        assert_eq!(log.iter().filter(|c| *c == "bootstrap").count(), 4);
+    }
+
+    #[test]
+    fn reload_does_not_retry_other_failures() {
+        let (r, log, _) = run_reload(0, 0, true);
+        assert!(r.unwrap_err().to_string().contains("bootstrap"));
+        assert_eq!(log.iter().filter(|c| *c == "bootstrap").count(), 1);
+    }
+
+    // ---- fix round 2: --config baked into the job, strict config loading
+
+    #[test]
+    fn plist_bakes_the_config_path_as_separate_arguments() {
+        let xml = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", Some(Path::new("/Users/k/My Notes/c&d.toml")));
+        well_formed(&xml);
+        assert!(xml.contains(
+            "<string>/A/vaire</string>\n        <string>sync</string>\n        <string>--config</string>\n        <string>/Users/k/My Notes/c&amp;d.toml</string>\n    </array>"
+        ), "{xml}");
+        let plain = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", None);
+        assert!(!plain.contains("--config"));
+    }
+
+    #[test]
+    fn systemd_bakes_the_quoted_config_path() {
+        let (service, _) = systemd_units(Path::new("/home/k/vaire"), None, Some(Path::new("/home/k/my notes/c.toml")));
+        assert!(service.contains("ExecStart=\"/home/k/vaire\" sync --config \"/home/k/my notes/c.toml\"\n"), "{service}");
+        let (plain, _) = systemd_units(Path::new("/home/k/vaire"), None, None);
+        assert!(plain.contains("ExecStart=\"/home/k/vaire\" sync\n"));
+    }
+
+    #[test]
+    fn schtasks_bake_the_quoted_config_path() {
+        let exe = Path::new(r"C:\Program Files\Vaire\vaire.exe");
+        let cfg = Path::new(r"C:\Users\K K\AppData\Roaming\vaire\c.toml");
+        let a = super::schtasks_args(exe, Some(cfg));
+        assert_eq!(a[6], r#""C:\Program Files\Vaire\vaire.exe" sync --config "C:\Users\K K\AppData\Roaming\vaire\c.toml""#);
+        let xml = schtasks_xml(exe, Some(cfg));
+        well_formed(&xml);
+        assert!(xml.contains(r#"<Arguments>sync --config "C:\Users\K K\AppData\Roaming\vaire\c.toml"</Arguments>"#), "{xml}");
+        assert!(schtasks_xml(exe, None).contains("<Arguments>sync</Arguments>"));
+    }
+
+    fn valid_config(dir: &Path) -> PathBuf {
+        let p = dir.join("c.toml");
+        std::fs::write(&p, "owner_name = \"K\"\nowner_emails = [\"k@x.com\"]\nnotes_repo_path = \"/n\"\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn install_config_must_load() {
+        let d = tempfile::tempdir().unwrap();
+        let ok = valid_config(d.path());
+        let (cfg, baked) = load_for_install(Some(ok.clone()), None).unwrap();
+        assert_eq!(cfg.extraction.runner, "claude");
+        assert_eq!(baked, Some(ok.clone()));
+        // Default config: used, and not baked in.
+        let (_, baked) = load_for_install(None, Some(ok)).unwrap();
+        assert_eq!(baked, None);
+    }
+
+    #[test]
+    fn install_fails_on_missing_or_bad_config_without_echoing_content() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("nope.toml");
+        let e = load_for_install(Some(missing.clone()), None).unwrap_err().to_string();
+        assert!(e.contains("cannot read the config") && e.contains("nope.toml"), "{e}");
+        let e = load_for_install(None, Some(missing)).unwrap_err().to_string();
+        assert!(e.contains("run `vaire init` first"), "{e}");
+        let bad = d.path().join("bad.toml");
+        std::fs::write(&bad, "owner_name = \"SECRET-LINE\" oops\n").unwrap();
+        for e in [load_for_install(Some(bad.clone()), None), load_for_install(None, Some(bad))] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("not valid") && !e.contains("SECRET-LINE"), "{e}");
+        }
+        assert!(load_for_install(None, None).unwrap_err().to_string().contains("no config path"));
+    }
+
+    #[test]
+    fn explicit_config_is_made_absolute() {
+        let abs = absolute_config(Path::new("rel/c.toml")).unwrap();
+        assert!(abs.is_absolute() && abs.ends_with("rel/c.toml"));
+    }
+}

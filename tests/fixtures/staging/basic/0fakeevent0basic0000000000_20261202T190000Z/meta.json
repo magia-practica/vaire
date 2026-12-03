@@ -1,0 +1,23 @@
+{
+  "title": "Weekly Product Sync",
+  "start": "2026-12-02T12:00:00-07:00",
+  "end": "2026-12-02T12:30:00-07:00",
+  "organizer": {"name": "Alice Example", "email": "alice.example@example.com"},
+  "attendees": [
+    {"name": "Rodion Raskolnikov", "email": "rodion.raskolnikov@example.com", "response": "accepted"},
+    {"name": "Alice Example", "email": "alice.example@example.com", "response": "accepted"},
+    {"name": "Bob Sample", "email": "bob.sample@example.com", "response": "tentative"}
+  ],
+  "meeting_link": "https://meet.example.com/abc-defg-hij",
+  "calendar_event_id": "0fakeevent0basic0000000000_20261202T190000Z",
+  "unscheduled": false,
+  "kevin_invited": true,
+  "kevin_response": "accepted",
+  "attendance_signals": ["granola_captured_by_me", "spoke_in_transcript", "gemini_attendee"],
+  "source_ids": {"granola": "gr-0001", "gemini": "gm-0001", "claude_meetings": null},
+  "source_links": {
+    "granola": "https://notes.example.com/granola/gr-0001",
+    "gemini": "https://docs.example.com/gemini/gm-0001"
+  },
+  "source_status": {"granola": "ok", "gemini": "ok", "claude_meetings": "no_notes"}
+}
