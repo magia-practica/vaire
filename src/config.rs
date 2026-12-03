@@ -101,6 +101,8 @@ pub struct Config {
     pub notes_folder: String,
     pub owner_name: String,
     pub owner_emails: Vec<String>,
+    /// Short name used in attendance callouts. Unset or blank: the first word of `owner_name`.
+    pub owner_display_name: Option<String>,
     pub timezone: Tz,
     pub backfill_start: NaiveDate,
     pub backfill_batch_size: u32,
@@ -118,6 +120,7 @@ struct Raw {
     notes_folder: Option<String>,
     owner_name: Option<String>,
     owner_emails: Option<Vec<String>>,
+    owner_display_name: Option<String>,
     timezone: Option<String>,
     // A TOML date literal or a string.
     backfill_start: Option<toml::Value>,
@@ -162,6 +165,18 @@ fn expand_home(path: PathBuf) -> PathBuf {
     expand_home_with(path, dirs::home_dir().as_deref())
 }
 
+impl Config {
+    /// The owner's short name for callouts: `owner_display_name` when set and not blank, else the
+    /// first whitespace-separated word of `owner_name`.
+    pub fn owner_short_name(&self) -> String {
+        let display = self.owner_display_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        display
+            .or_else(|| self.owner_name.split_whitespace().next())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
 pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     let p = path.display().to_string();
     let text = std::fs::read_to_string(path)
@@ -204,6 +219,7 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
         notes_folder: raw.notes_folder.unwrap_or_else(|| "meetings".into()),
         owner_name: raw.owner_name.ok_or_else(|| missing("owner_name"))?,
         owner_emails: raw.owner_emails.ok_or_else(|| missing("owner_emails"))?,
+        owner_display_name: raw.owner_display_name,
         timezone,
         backfill_start,
         backfill_batch_size: raw.backfill_batch_size.unwrap_or(20),
@@ -278,6 +294,23 @@ mod tests {
         assert!(load_config(&p).unwrap_err().to_string().contains("owner_name"));
         let p = write(d.path(), &valid_text(&[("owner_emails", None)]));
         assert!(load_config(&p).unwrap_err().to_string().contains("owner_emails"));
+    }
+
+    #[test]
+    fn test_owner_short_name_defaults_to_first_word() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = load_config(&write(d.path(), &valid_text(&[]))).unwrap();
+        assert_eq!(cfg.owner_display_name, None);
+        assert_eq!(cfg.owner_short_name(), "Rodion");
+        let cfg = load_config(&write(d.path(), &valid_text(&[("owner_display_name", Some("\"   \""))]))).unwrap();
+        assert_eq!(cfg.owner_short_name(), "Rodion", "blank falls back");
+    }
+
+    #[test]
+    fn test_owner_display_name_overrides() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = load_config(&write(d.path(), &valid_text(&[("owner_display_name", Some("\"Rodya\""))]))).unwrap();
+        assert_eq!(cfg.owner_short_name(), "Rodya");
     }
 
     #[test]

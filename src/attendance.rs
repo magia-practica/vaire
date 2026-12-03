@@ -7,7 +7,7 @@ pub enum Attended {
     Unknown,
 }
 
-pub fn resolve_attendance(signals: &[Signal], kevin_response: Option<&str>) -> (Attended, Vec<String>) {
+pub fn resolve_attendance(signals: &[Signal], owner_response: Option<&str>) -> (Attended, Vec<String>) {
     let presence: Vec<String> = signals
         .iter()
         .filter(|s| **s != Signal::SharedNotListed)
@@ -17,7 +17,7 @@ pub fn resolve_attendance(signals: &[Signal], kevin_response: Option<&str>) -> (
         return (Attended::Yes, presence);
     }
     let mut evidence = Vec::new();
-    if kevin_response == Some("declined") {
+    if owner_response == Some("declined") {
         evidence.push("declined".to_string());
     }
     if signals.contains(&Signal::SharedNotListed) {
@@ -30,15 +30,15 @@ pub fn resolve_attendance(signals: &[Signal], kevin_response: Option<&str>) -> (
 }
 
 /// `evidence` is the second element returned by `resolve_attendance`.
-pub fn attendance_callout(attended: Attended, kevin_response: Option<&str>, evidence: &[String]) -> Option<String> {
+pub fn attendance_callout(owner: &str, attended: Attended, owner_response: Option<&str>, evidence: &[String]) -> Option<String> {
     match attended {
         Attended::Yes => None,
-        Attended::Unknown => Some("> [!note] Kevin's attendance is unknown".to_string()),
+        Attended::Unknown => Some(format!("> [!note] {owner}'s attendance is unknown")),
         Attended::No => {
-            if kevin_response == Some("declined") || evidence.iter().any(|e| e == "declined") {
-                Some("> [!note] Kevin was not present (declined)".to_string())
+            if owner_response == Some("declined") || evidence.iter().any(|e| e == "declined") {
+                Some(format!("> [!note] {owner} was not present (declined)"))
             } else {
-                Some("> [!note] Kevin was not present (not on the invite or in the transcript)".to_string())
+                Some(format!("> [!note] {owner} was not present (not on the invite or in the transcript)"))
             }
         }
     }
@@ -94,21 +94,21 @@ mod tests {
     #[test]
     fn test_callouts() {
         assert_eq!(
-            attendance_callout(Attended::No, Some("declined"), &s(&["declined"])).as_deref(),
-            Some("> [!note] Kevin was not present (declined)")
+            attendance_callout("Rodion", Attended::No, Some("declined"), &s(&["declined"])).as_deref(),
+            Some("> [!note] Rodion was not present (declined)")
         );
         assert_eq!(
-            attendance_callout(Attended::No, None, &s(&["shared_not_listed"])).as_deref(),
-            Some("> [!note] Kevin was not present (not on the invite or in the transcript)")
+            attendance_callout("Rodion", Attended::No, None, &s(&["shared_not_listed"])).as_deref(),
+            Some("> [!note] Rodion was not present (not on the invite or in the transcript)")
         );
         assert_eq!(
-            attendance_callout(Attended::No, Some("declined"), &s(&["declined", "shared_not_listed"])).as_deref(),
-            Some("> [!note] Kevin was not present (declined)")
+            attendance_callout("Rodion", Attended::No, Some("declined"), &s(&["declined", "shared_not_listed"])).as_deref(),
+            Some("> [!note] Rodion was not present (declined)")
         );
         assert_eq!(
-            attendance_callout(Attended::Unknown, None, &[]).as_deref(),
-            Some("> [!note] Kevin's attendance is unknown")
+            attendance_callout("Rodion", Attended::Unknown, None, &[]).as_deref(),
+            Some("> [!note] Rodion's attendance is unknown")
         );
-        assert_eq!(attendance_callout(Attended::Yes, None, &s(&["granola_captured_by_me"])), None);
+        assert_eq!(attendance_callout("Rodion", Attended::Yes, None, &s(&["granola_captured_by_me"])), None);
     }
 }

@@ -27,9 +27,9 @@ pub struct FrontMatter {
     pub timezone: String,
     pub organizer: Option<Person>,
     pub attendees: Vec<Person>,
-    pub kevin_invited: bool,
-    pub kevin_response: String,
-    pub kevin_attended: Option<bool>,
+    pub owner_invited: bool,
+    pub owner_response: String,
+    pub owner_attended: Option<bool>,
     pub attendance_evidence: Vec<String>,
     pub meeting_link: Option<String>,
     pub calendar_event_id: Option<String>,
@@ -165,13 +165,13 @@ impl FrontMatter {
                 person_fields(&mut o, p, "- ", "  ");
             }
         }
-        let _ = writeln!(o, "kevin_invited: {}", self.kevin_invited);
-        let _ = writeln!(o, "kevin_response: {}", scalar(&self.kevin_response));
-        match self.kevin_attended {
+        let _ = writeln!(o, "owner_invited: {}", self.owner_invited);
+        let _ = writeln!(o, "owner_response: {}", scalar(&self.owner_response));
+        match self.owner_attended {
             Some(b) => {
-                let _ = writeln!(o, "kevin_attended: {b}");
+                let _ = writeln!(o, "owner_attended: {b}");
             }
-            None => o.push_str("kevin_attended: null\n"),
+            None => o.push_str("owner_attended: null\n"),
         }
         list(&mut o, "attendance_evidence", &self.attendance_evidence);
         let _ = writeln!(o, "meeting_link: {}", opt(&self.meeting_link));

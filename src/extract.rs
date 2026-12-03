@@ -401,7 +401,7 @@ mod tests {
         let out = r#"{"type":"result","is_error":false,"result":"{\"action_items\":[{\"text\":\"a\\nb\",\"owner_name\":null,\"owner_email\":null,\"due\":null,\"sources\":[\"granola\"]}],\"decisions\":[{\"text\":\"c\\r\\n d\",\"sources\":[\"granola\"]}],\"deadlines\":[]}"}"#;
         let notes = BTreeMap::from([(SourceName::Granola, "n".to_string())]);
         let cfg = crate::config::Config {
-            notes_repo_path: "r".into(), notes_folder: "n".into(), owner_name: "O".into(), owner_emails: vec!["o@example.com".into()],
+            notes_repo_path: "r".into(), notes_folder: "n".into(), owner_name: "O".into(), owner_emails: vec!["o@example.com".into()], owner_display_name: None,
             timezone: chrono_tz::UTC, backfill_start: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), backfill_batch_size: 1,
             finalize_after_hours: 48, overlap_hours: 6, calendar: Default::default(), sources: Default::default(),
             extraction: Default::default(), google: Default::default(),

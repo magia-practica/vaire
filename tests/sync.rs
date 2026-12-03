@@ -734,7 +734,7 @@ async fn moved_file_found_by_index_source_ids_when_all_sources_kept() {
     let text = std::fs::read_to_string(&files[0]).unwrap();
     assert!(text.contains("solo notes"));
     assert!(text.contains("granola: unavailable"), "{text}");
-    assert!(text.contains("kevin_attended: true"), "kept signals: {text}");
+    assert!(text.contains("owner_attended: true"), "kept signals: {text}");
     let st = load_state(&h.root).unwrap();
     assert_eq!(st.index["unsched-granola-solo1"].source_ids.get(&Granola).map(String::as_str), Some("solo1"));
 }
@@ -832,7 +832,7 @@ async fn owner_email_case_insensitive() {
     e.self_response = None;
     let r = Run::new(vec![e]).source(Granola, vec![ok(cand(Granola, "g1", "Weekly", "2026-12-02T10:00:00-08:00"), "n")]);
     sync(&h, r, now(), 0).await;
-    assert!(only_file(&h).contains("kevin_invited: true"));
+    assert!(only_file(&h).contains("owner_invited: true"));
 }
 
 /// Git off: nothing committed.
