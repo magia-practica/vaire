@@ -1,0 +1,54 @@
+name: release
+
+# Same shape as nodimargo's release workflow, without the public mirror repo:
+# Vairë's own repo is public, so its releases are the public ones.
+#
+# Every merge to main runs release-please. It keeps a release pull request
+# open (version bump in Cargo.toml and Cargo.lock, plus CHANGELOG.md) built
+# from the conventional commits merged since the last release. Merging that
+# pull request creates the vX.Y.Z tag and GitHub release, and then build.yml
+# builds every platform and attaches the files to it.
+#
+# Run by hand with an existing tag to rebuild and re-upload its files.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag whose files to rebuild and re-upload (run from main)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  release-please:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: main
+
+  build:
+    needs: release-please
+    if: ${{ always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
+    secrets: inherit

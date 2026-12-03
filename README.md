@@ -269,11 +269,27 @@ This goes away once Vaire.app is signed with an Apple Developer ID. macOS then r
 cargo build
 cargo test
 scripts/build-macos-app.sh   # macOS: builds and signs target/Vaire.app
+scripts/package-macos-dmg.sh # macOS: wraps it in target/Vaire-<version>.dmg
 ```
 
 See [`CLAUDE.md`](CLAUDE.md) for the module layout and rules.
 
 Claude Meetings content is exported by an hourly cloud scheduled task that follows [`cloud/claude-meetings.md`](cloud/claude-meetings.md).
+
+### Releases
+
+Releases work the way they do in nodimargo, using [release-please](https://github.com/googleapis/release-please).
+
+1. Write commit messages (or squash-merge pull request titles) as [conventional commits](https://www.conventionalcommits.org/). `fix: ...` makes a patch release and `feat: ...` a minor one. While the version is below 1.0, a breaking change (`feat!: ...`) also makes a minor release. Other prefixes such as `docs:`, `chore:` and `ci:` don't trigger a release on their own.
+2. Each merge to `main` updates an open pull request named `chore(main): release X.Y.Z`. It bumps the version in `Cargo.toml` and `Cargo.lock` and adds the changes to `CHANGELOG.md`.
+3. Merging that pull request creates the `vX.Y.Z` tag and GitHub release. `build.yml` then builds every platform on the self-hosted runners and attaches the files, each with a `.sha256` file:
+   - a signed, notarized and stapled `Vaire-vX.Y.Z.dmg` for macOS (Apple silicon and Intel in one)
+   - a `.zip` for Windows
+   - `.tar.gz` files for Linux on x86_64 and ARM
+
+To check the builds, signing and notarization without releasing anything, run the `build` workflow by hand from the Actions tab. To rebuild the files of an existing release, run the `release` workflow by hand with its tag.
+
+The signing secrets live in the repository's `release` environment: `MACOS_CERTIFICATE_P12` (a base64-encoded Developer ID Application certificate), `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`.
 
 ### Settings reference
 
