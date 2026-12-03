@@ -7,13 +7,18 @@ const USAGE: &str = "usage:
   vaire auth google [--config PATH]
   vaire doctor [--config PATH]
   vaire init [--config PATH] [--force]
-  vaire install-schedule [--config PATH] [--uninstall]";
+  vaire install-schedule [--config PATH] [--uninstall]
+  vaire --version";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        ["--version" | "-V"] => {
+            println!("vaire {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         ["sync", rest @ ..] => return sync(rest).await,
         ["doctor", rest @ ..] => return doctor(rest).await,
         ["init", rest @ ..] => return init(rest),

@@ -18,6 +18,8 @@ pub enum ConfigError {
     BadBackfillStart(String),
     #[error("calendar.provider = \"eventkit\" is only available on macOS; use \"google\"")]
     EventKitUnsupported,
+    #[error("extraction.mode must be \"claude\", \"api\" or \"off\", not {0:?}")]
+    BadExtractionMode(String),
 }
 
 /// EventKit exists only on macOS; choosing it elsewhere is a configuration error.
@@ -76,16 +78,58 @@ pub struct SourcesConfig {
     pub claude_meetings: SourceConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+/// How action items, decisions and deadlines are extracted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtractionMode {
+    /// The Claude Code CLI (`runner`).
+    #[default]
+    Claude,
+    /// The Anthropic API, with a key from the credential store.
+    Api,
+    /// No extraction.
+    Off,
+}
+
+impl ExtractionMode {
+    fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s {
+            "claude" => Ok(Self::Claude),
+            "api" => Ok(Self::Api),
+            "off" => Ok(Self::Off),
+            other => Err(ConfigError::BadExtractionMode(other.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionConfig {
+    pub mode: ExtractionMode,
+    /// Applies only to `ExtractionMode::Claude`.
     pub runner: String,
     pub model: String,
 }
 
 impl Default for ExtractionConfig {
     fn default() -> Self {
-        Self { runner: "claude".into(), model: "claude-sonnet-5-5".into() }
+        Self { mode: ExtractionMode::Claude, runner: "claude".into(), model: "claude-sonnet-5-5".into() }
+    }
+}
+
+/// `[extraction]` as written; `mode` stays a string so an unknown value is a config error that
+/// names the key rather than a generic TOML error.
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawExtraction {
+    mode: Option<String>,
+    runner: String,
+    model: String,
+}
+
+impl Default for RawExtraction {
+    fn default() -> Self {
+        let d = ExtractionConfig::default();
+        Self { mode: None, runner: d.runner, model: d.model }
     }
 }
 
@@ -132,7 +176,7 @@ struct Raw {
     #[serde(default)]
     sources: SourcesConfig,
     #[serde(default)]
-    extraction: ExtractionConfig,
+    extraction: RawExtraction,
     #[serde(default)]
     google: GoogleConfig,
 }
@@ -208,7 +252,11 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     sources.yogurt.mcp_path = sources.yogurt.mcp_path.map(expand_home);
     let mut google = raw.google;
     google.client_file = google.client_file.map(expand_home);
-    let mut extraction = raw.extraction;
+    let mode = match raw.extraction.mode.as_deref() {
+        None => ExtractionMode::Claude,
+        Some(m) => ExtractionMode::parse(m)?,
+    };
+    let mut extraction = ExtractionConfig { mode, runner: raw.extraction.runner, model: raw.extraction.model };
     let runner = expand_home(PathBuf::from(&extraction.runner));
     if let Some(r) = runner.to_str() {
         extraction.runner = r.to_string();
@@ -415,6 +463,30 @@ mod tests {
         // A bare command name is not a path and stays as written.
         let cfg = load_config(&write(d.path(), &valid_text(&[]))).unwrap();
         assert_eq!(cfg.extraction.runner, "claude");
+    }
+
+    #[test]
+    fn mode_defaults_to_claude() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = load_config(&write(d.path(), &valid_text(&[]))).unwrap();
+        assert_eq!(cfg.extraction.mode, ExtractionMode::Claude);
+    }
+
+    #[test]
+    fn mode_api_and_off_parse() {
+        let d = tempfile::tempdir().unwrap();
+        for (text, want) in [("api", ExtractionMode::Api), ("off", ExtractionMode::Off), ("claude", ExtractionMode::Claude)] {
+            let t = format!("{}[extraction]\nmode = \"{text}\"\n", valid_text(&[]));
+            assert_eq!(load_config(&write(d.path(), &t)).unwrap().extraction.mode, want);
+        }
+    }
+
+    #[test]
+    fn unknown_mode_is_an_error_naming_the_key() {
+        let d = tempfile::tempdir().unwrap();
+        let t = format!("{}[extraction]\nmode = \"gpt\"\n", valid_text(&[]));
+        let err = load_config(&write(d.path(), &t)).unwrap_err();
+        assert!(err.to_string().contains("extraction.mode"), "{err}");
     }
 
     #[test]

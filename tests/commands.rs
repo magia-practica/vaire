@@ -46,3 +46,12 @@ fn bad_arguments_exit_2() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
     }
 }
+
+#[test]
+fn version_prints_the_crate_version() {
+    for flag in ["--version", "-V"] {
+        let out = vaire().arg(flag).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("vaire {}\n", env!("CARGO_PKG_VERSION")));
+    }
+}
