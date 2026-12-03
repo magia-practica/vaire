@@ -92,7 +92,7 @@ impl AnthropicApi {
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(|s| Duration::from_secs(s).min(MAX_WAIT));
             return Err(Failure {
-                error: ExtractError::Failed(format!("http {code}")),
+                error: ExtractError::Api(format!("http {code}")),
                 retry: !matches!(code, 400 | 401 | 403),
                 wait,
             });
@@ -106,9 +106,9 @@ impl AnthropicApi {
 /// Never uses reqwest's Display text, which can include the URL.
 fn transport_error(e: &reqwest::Error) -> ExtractError {
     if e.is_timeout() {
-        ExtractError::Timeout
+        ExtractError::Api("timed out".into())
     } else {
-        ExtractError::Failed("network error".into())
+        ExtractError::Api("network error".into())
     }
 }
 
@@ -146,10 +146,10 @@ impl Extractor for AnthropicApi {
             .timeout(self.timeout)
             .redirect(Policy::none())
             .build()
-            .map_err(|_| ExtractError::Failed("client error".into()))?;
+            .map_err(|_| ExtractError::Api("client error".into()))?;
         // Sensitive, so reqwest's own Debug output hides it too. A key that is not a valid
         // header value can never succeed, so it is not retried and not a network error.
-        let mut key = HeaderValue::from_str(&self.key).map_err(|_| ExtractError::Failed("invalid API key".into()))?;
+        let mut key = HeaderValue::from_str(&self.key).map_err(|_| ExtractError::Api("invalid API key".into()))?;
         key.set_sensitive(true);
         let mut last = ExtractError::Invalid;
         for n in 0..2 {

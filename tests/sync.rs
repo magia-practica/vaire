@@ -1346,6 +1346,7 @@ fn claude_meetings_in_plain_folder_is_a_warning_not_an_error() {
     assert!(!vaire::sync::claude_meetings_usable(&h.root));
     let mut cfg = h.cfg.clone();
     cfg.sources.claude_meetings.enabled = true;
+    cfg.sources.yogurt.enabled = false;
     let deps = deps_from_config(&cfg).unwrap();
     assert!(deps.sources.iter().all(|s| s.name() != ClaudeMeetings));
     assert_eq!(deps.not_installed, vec![ClaudeMeetings]);
@@ -1357,6 +1358,7 @@ fn claude_meetings_in_remote_repo_is_kept_without_warnings() {
     let h = harness("2026-11-01", 20, 6);
     let mut cfg = h.cfg.clone();
     cfg.sources.claude_meetings.enabled = true;
+    cfg.sources.yogurt.enabled = false;
     let deps = deps_from_config(&cfg).unwrap();
     assert!(deps.sources.iter().any(|s| s.name() == ClaudeMeetings));
     assert!(deps.warnings.is_empty(), "{:?}", deps.warnings);

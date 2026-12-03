@@ -162,6 +162,22 @@ fn retries_once_after_429_honouring_retry_after() {
 }
 
 #[test]
+fn retries_once_after_503() {
+    let f = start(vec![Reply::Http(503, vec![], "{}".into()), ok_reply(GOOD)]);
+    let (a, sleeps) = api(&f.url, Duration::from_secs(10));
+    assert!(a.extract(&notes(), &cfg()).is_ok());
+    assert_eq!(secs(&sleeps), vec![Duration::from_secs(10)]);
+}
+
+#[test]
+fn non_numeric_retry_after_waits_10s() {
+    let f = start(vec![Reply::Http(429, vec![("retry-after", "soon".into())], "{}".into()), ok_reply(GOOD)]);
+    let (a, sleeps) = api(&f.url, Duration::from_secs(10));
+    assert!(a.extract(&notes(), &cfg()).is_ok());
+    assert_eq!(secs(&sleeps), vec![Duration::from_secs(10)]);
+}
+
+#[test]
 fn retry_after_is_capped_at_60s() {
     let f = start(vec![Reply::Http(429, vec![("retry-after", "600".into())], "{}".into()), ok_reply(GOOD)]);
     let (a, sleeps) = api(&f.url, Duration::from_secs(10));
@@ -174,7 +190,7 @@ fn no_retry_on_401() {
     let f = start(vec![Reply::Http(401, vec![], "{}".into()), ok_reply(GOOD)]);
     let (a, sleeps) = api(&f.url, Duration::from_secs(10));
     match a.extract(&notes(), &cfg()) {
-        Err(ExtractError::Failed(m)) => assert_eq!(m, "http 401"),
+        Err(ExtractError::Api(m)) => assert_eq!(m, "http 401"),
         other => panic!("{other:?}"),
     }
     assert_eq!(f.seen.lock().unwrap().len(), 1);
@@ -202,7 +218,7 @@ fn max_tokens_stop_is_invalid() {
 fn timeout_is_per_attempt() {
     let f = start(vec![Reply::Stall, Reply::Stall]);
     let (a, _) = api(&f.url, Duration::from_millis(200));
-    assert!(matches!(a.extract(&notes(), &cfg()), Err(ExtractError::Timeout)));
+    assert!(matches!(a.extract(&notes(), &cfg()), Err(ExtractError::Api(ref m)) if m == "timed out"));
     assert_eq!(f.seen.lock().unwrap().len(), 2);
 }
 
@@ -218,7 +234,7 @@ fn error_and_debug_never_contain_key_or_body() {
         assert!(!s.contains("SECRET-BODY"), "{s}");
         assert!(!s.contains(KEY), "{s}");
     }
-    assert!(matches!(e, ExtractError::Failed(ref m) if m == "http 500"));
+    assert!(matches!(e, ExtractError::Api(ref m) if m == "http 500"));
 }
 
 #[test]
@@ -227,7 +243,7 @@ fn network_error_is_generic() {
     // because Windows can be slow to refuse. A refusal is a network error, never a Timeout.
     let (a, sleeps) = api("http://127.0.0.1:1/v1/messages", Duration::from_secs(30));
     match a.extract(&notes(), &cfg()) {
-        Err(ExtractError::Failed(m)) => assert_eq!(m, "network error"),
+        Err(ExtractError::Api(m)) => assert_eq!(m, "network error"),
         other => panic!("{other:?}"),
     }
     assert_eq!(secs(&sleeps).len(), 1);
@@ -240,7 +256,7 @@ fn key_with_invalid_header_characters_is_not_retried() {
     let sleep: Arc<dyn Fn(Duration) + Send + Sync> = Arc::new(move |d| s.lock().unwrap().push(d));
     let a = AnthropicApi::with("http://127.0.0.1:1/v1/messages".into(), "sk-ant-bad\nkey".into(), Duration::from_secs(5), sleep);
     match a.extract(&notes(), &cfg()) {
-        Err(ExtractError::Failed(m)) => assert_eq!(m, "invalid API key"),
+        Err(ExtractError::Api(m)) => assert_eq!(m, "invalid API key"),
         other => panic!("{other:?}"),
     }
     assert!(secs(&sleeps).is_empty());
