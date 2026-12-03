@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
+use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 
@@ -68,13 +69,14 @@ impl AnthropicApi {
     fn attempt(
         &self,
         client: &Client,
+        key: &HeaderValue,
         body: &str,
         notes: &BTreeMap<SourceName, String>,
         cfg: &Config,
     ) -> Result<Extraction, Failure> {
         let resp = client
             .post(&self.endpoint)
-            .header("x-api-key", &self.key)
+            .header("x-api-key", key.clone())
             .header("anthropic-version", VERSION)
             .header("content-type", "application/json")
             .body(body.to_string())
@@ -145,9 +147,13 @@ impl Extractor for AnthropicApi {
             .redirect(Policy::none())
             .build()
             .map_err(|_| ExtractError::Failed("client error".into()))?;
+        // Sensitive, so reqwest's own Debug output hides it too. A key that is not a valid
+        // header value can never succeed, so it is not retried and not a network error.
+        let mut key = HeaderValue::from_str(&self.key).map_err(|_| ExtractError::Failed("invalid API key".into()))?;
+        key.set_sensitive(true);
         let mut last = ExtractError::Invalid;
         for n in 0..2 {
-            match self.attempt(&client, &body, notes, cfg) {
+            match self.attempt(&client, &key, &body, notes, cfg) {
                 Ok(x) => return Ok(x),
                 Err(f) => {
                     last = f.error;

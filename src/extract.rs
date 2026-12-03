@@ -41,9 +41,9 @@ pub struct Extraction {
 pub enum ExtractError {
     #[error("could not start the extraction command")]
     Spawn,
-    #[error("extraction command failed ({0})")]
+    #[error("extraction failed ({0})")]
     Failed(String),
-    #[error("extraction command timed out")]
+    #[error("extraction timed out")]
     Timeout,
     #[error("extraction returned invalid output")]
     Invalid,

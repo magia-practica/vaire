@@ -223,11 +223,35 @@ fn error_and_debug_never_contain_key_or_body() {
 
 #[test]
 fn network_error_is_generic() {
-    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-    let (a, sleeps) = api(&format!("http://127.0.0.1:{port}/v1/messages"), Duration::from_secs(5));
+    // Port 1 (tcpmux) is not listened on; the connection is refused. The timeout is generous
+    // because Windows can be slow to refuse. A refusal is a network error, never a Timeout.
+    let (a, sleeps) = api("http://127.0.0.1:1/v1/messages", Duration::from_secs(30));
     match a.extract(&notes(), &cfg()) {
         Err(ExtractError::Failed(m)) => assert_eq!(m, "network error"),
         other => panic!("{other:?}"),
     }
     assert_eq!(secs(&sleeps).len(), 1);
+}
+
+#[test]
+fn key_with_invalid_header_characters_is_not_retried() {
+    let (_, sleeps) = api("http://127.0.0.1:1/v1/messages", Duration::from_secs(5));
+    let s = sleeps.clone();
+    let sleep: Arc<dyn Fn(Duration) + Send + Sync> = Arc::new(move |d| s.lock().unwrap().push(d));
+    let a = AnthropicApi::with("http://127.0.0.1:1/v1/messages".into(), "sk-ant-bad\nkey".into(), Duration::from_secs(5), sleep);
+    match a.extract(&notes(), &cfg()) {
+        Err(ExtractError::Failed(m)) => assert_eq!(m, "invalid API key"),
+        other => panic!("{other:?}"),
+    }
+    assert!(secs(&sleeps).is_empty());
+}
+
+/// Production calls the extractor from `spawn_blocking` inside a tokio runtime.
+#[tokio::test]
+async fn works_from_spawn_blocking() {
+    let f = start(vec![ok_reply(GOOD)]);
+    let (a, _) = api(&f.url, Duration::from_secs(10));
+    let (n, c) = (notes(), cfg());
+    let x = tokio::task::spawn_blocking(move || a.extract(&n, &c)).await.unwrap().unwrap();
+    assert_eq!(x.action_items.len(), 1);
 }
