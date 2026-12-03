@@ -1,0 +1,275 @@
+name: build
+
+# Release builds for every platform. Called by release.yml with the new tag;
+# also runnable by hand (Run workflow, no tag) to check the builds, signing and
+# notarization before a release. A run without a tag uploads nothing.
+# Pull requests do not run it.
+#
+# Runners: the magia-practica self-hosted machines, as in nodimargo. The Mac
+# builds both macOS architectures, the Linux x86_64 box builds both Linux
+# targets, and the Windows box builds Windows. The upload job is GitHub-hosted.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: [self-hosted, Linux, X64]
+          - target: aarch64-unknown-linux-gnu
+            runner: [self-hosted, Linux, X64]      # cross-compile + QEMU smoke test
+          - target: x86_64-pc-windows-msvc
+            runner: [self-hosted, Windows, X64]
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Put Cargo on PATH (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo_bin="${CARGO_HOME:-$USERPROFILE\\.cargo}\\bin"   # Windows-style path for GITHUB_PATH
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+
+      - name: Install the toolchain and target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add "$TARGET"
+
+      - name: Install the aarch64 Linux cross toolchain and QEMU
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null || ! command -v qemu-aarch64 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+          fi
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          exe=""
+          case "$TARGET" in *windows*) exe=".exe" ;; esac
+          runner=()
+          [ "$TARGET" = aarch64-unknown-linux-gnu ] && runner=(qemu-aarch64 -L /usr/aarch64-linux-gnu)
+          out="$(${runner[@]+"${runner[@]}"} "target/$TARGET/release/vaire$exe" --version)"
+          echo "$out"
+          want="vaire $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$out" = "$want" ] || { echo "::error::expected '$want'"; exit 1; }
+
+      - name: Package
+        if: inputs.tag != ''
+        id: pkg
+        run: |
+          set -euo pipefail
+          exe=""
+          case "$TARGET" in *windows*) exe=".exe" ;; esac
+          name="vaire-${TAG}-${TARGET}"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/vaire$exe" README.md "dist/$name/"
+          cd dist
+          case "$TARGET" in
+            *windows*)
+              ext=zip
+              powershell -NoProfile -Command "Compress-Archive -Path './$name' -DestinationPath './$name.zip' -Force"
+              ;;
+            *)
+              ext=tar.gz
+              tar -czf "$name.tar.gz" "$name"
+              ;;
+          esac
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$name.$ext" > "$name.$ext.sha256"
+          else
+            shasum -a 256 "$name.$ext" > "$name.$ext.sha256"
+          fi
+          echo "archive=dist/$name.$ext" >> "$GITHUB_OUTPUT"
+          echo "checksum=dist/$name.$ext.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the archive for the upload job
+        if: inputs.tag != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ${{ steps.pkg.outputs.archive }}
+            ${{ steps.pkg.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    name: build (macOS universal, signed and notarized)
+    runs-on: [self-hosted, macOS, ARM64]
+    # The signing secrets live in the `release` environment (main branch only).
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      # Use rustup's own cargo and rustc, even if a Homebrew Rust is earlier on
+      # PATH, so the x86_64 target rustup adds is the one the build sees.
+      - name: Install the toolchain and targets
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+          dirname "$(rustup which --toolchain stable cargo)" >> "$GITHUB_PATH"
+
+      # A throwaway keychain, deleted (and the runner user's keychain search
+      # list put back) at the end of the job, so the certificate never stays
+      # on the self-hosted Mac.
+      - name: Import the Developer ID certificate
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERTIFICATE_P12" ]; then
+            if [ -n "$TAG" ]; then
+              echo "::error::a release must be signed; MACOS_CERTIFICATE_P12 is not set in the release environment"
+              exit 1
+            fi
+            echo "::warning::no signing certificate; building an ad-hoc signed, unnotarized dmg"
+            exit 0
+          fi
+          security list-keychains -d user | tr -d '" ' > "$RUNNER_TEMP/keychains.orig"
+          kc="$RUNNER_TEMP/vaire-signing-$GITHUB_RUN_ID.keychain-db"
+          kc_pw="$(openssl rand -hex 24)"
+          security create-keychain -p "$kc_pw" "$kc"
+          echo "VAIRE_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          p12="$RUNNER_TEMP/cert-$GITHUB_RUN_ID.p12"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$p12"
+          security import "$p12" -k "$kc" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
+          # shellcheck disable=SC2046 # one keychain path per line
+          security list-keychains -d user -s "$kc" $(cat "$RUNNER_TEMP/keychains.orig")
+          id="$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$id" ]; then
+            echo "::error::no 'Developer ID Application' identity in MACOS_CERTIFICATE_P12"
+            exit 1
+          fi
+          echo "VAIRE_SIGN_ID=$id" >> "$GITHUB_ENV"
+
+      - name: Build Vaire.app (Apple silicon + Intel)
+        env:
+          VAIRE_UNIVERSAL: "1"
+        run: scripts/build-macos-app.sh
+
+      - name: Smoke test both architectures
+        run: |
+          set -euo pipefail
+          bin=target/Vaire.app/Contents/MacOS/vaire
+          want="vaire $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "$(arch -arm64 "$bin" --version)" = "$want" ]
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            [ "$(arch -x86_64 "$bin" --version)" = "$want" ]
+          else
+            echo "::warning::Rosetta is unavailable; skipping the x86_64 smoke test"
+          fi
+          echo "smoke test passed: $want"
+
+      - name: Package the dmg (notarize and staple when signed)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VAIRE_SIGN_ID:-}" ]; then
+            unset APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID
+          elif [ -z "$APPLE_ID" ] && [ -n "$TAG" ]; then
+            echo "::error::a release must be notarized; set APPLE_ID, APPLE_APP_PASSWORD and APPLE_TEAM_ID"
+            exit 1
+          fi
+          if [ -n "$TAG" ]; then export VAIRE_VERSION="$TAG"; fi
+          scripts/package-macos-dmg.sh
+          cd target
+          dmg="$(ls Vaire-*.dmg)"
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+
+      - name: Keep the dmg for the upload job
+        if: inputs.tag != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-universal
+          path: |
+            target/Vaire-*.dmg
+            target/Vaire-*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/keychains.orig" ]; then
+            # shellcheck disable=SC2046
+            security list-keychains -d user -s $(cat "$RUNNER_TEMP/keychains.orig") || true
+            rm -f "$RUNNER_TEMP/keychains.orig"
+          fi
+          if [ -n "${VAIRE_KEYCHAIN:-}" ]; then
+            security delete-keychain "$VAIRE_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP"/cert-*.p12
+
+  # Uploads every platform's files to the release in one place, after all
+  # builds pass. A GitHub-hosted runner has `gh` preinstalled.
+  upload:
+    needs: [build, macos]
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

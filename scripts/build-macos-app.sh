@@ -32,6 +32,10 @@ fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp macos/Info.plist "$app/Contents/Info.plist"
+# The bundle's version always comes from Cargo.toml, which release-please bumps.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 cp "$bin" "$app/Contents/MacOS/vaire"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
