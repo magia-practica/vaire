@@ -175,7 +175,7 @@ By default Vairë runs the `claude` command to pick out action items, decisions 
 
 Never paste the key into the settings file. It belongs only in the credential store, and it looks like `sk-ant-...`. To take the key out again, run `vaire auth anthropic --remove`.
 
-You can also set `mode = "off"` to turn extraction off. Your notes are still written, but without the action items, decisions and deadlines, and `vaire doctor` warns you about that each time you run `vaire doctor`.
+You can also set `mode = "off"` to turn extraction off. Your notes are still written, but without the action items, decisions and deadlines, and `vaire doctor` warns you about it each time you run it.
 
 ## Working with the schedule
 
