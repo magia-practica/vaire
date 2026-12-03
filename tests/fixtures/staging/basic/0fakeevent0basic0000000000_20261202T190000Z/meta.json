@@ -11,8 +11,8 @@
   "meeting_link": "https://meet.example.com/abc-defg-hij",
   "calendar_event_id": "0fakeevent0basic0000000000_20261202T190000Z",
   "unscheduled": false,
-  "kevin_invited": true,
-  "kevin_response": "accepted",
+  "owner_invited": true,
+  "owner_response": "accepted",
   "attendance_signals": ["granola_captured_by_me", "spoke_in_transcript", "gemini_attendee"],
   "source_ids": {"granola": "gr-0001", "gemini": "gm-0001", "claude_meetings": null},
   "source_links": {

@@ -134,6 +134,7 @@ mod tests {
             notes_repo_path: "r".into(),
             notes_folder: "n".into(),
             owner_name: "Rodion Raskolnikov".into(),
+            owner_display_name: None,
             owner_emails: vec!["rodion.raskolnikov@example.com".into()],
             timezone: chrono_tz::UTC,
             backfill_start: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),

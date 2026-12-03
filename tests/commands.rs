@@ -13,7 +13,8 @@ fn init_writes_a_config_and_refuses_to_overwrite() {
     let ok = vaire().args(["init", "--config", p.to_str().unwrap()]).output().unwrap();
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     let text = std::fs::read_to_string(&p).unwrap();
-    assert!(text.contains("owner_name = \"\"") && text.contains("notes_folder = \"meetings\""));
+    // owner_name may be pre-filled from the account name, so only its presence is stable.
+    assert!(text.contains("\nowner_name = \"") && text.contains("notes_folder = \"meetings\""));
 
     std::fs::write(&p, "mine").unwrap();
     let again = vaire().args(["init", "--config", p.to_str().unwrap()]).output().unwrap();

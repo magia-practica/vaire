@@ -10,6 +10,9 @@ const TEMPLATE: &str = r#"# Vairë configuration. Fill in the three required key
 # Your name and email addresses as they appear on your calendar and in your notes.
 owner_name = ""
 owner_emails = []
+# Optional: the short name used in attendance callouts, e.g. "Rodion was not present".
+# Default: the first word of owner_name.
+# owner_display_name = ""
 # The git checkout of your notes repository (it needs a remote to push to).
 # Paths in this file may start with ~ for your home folder, e.g. "~/src/notes".
 notes_repo_path = ""
@@ -67,15 +70,44 @@ pub fn template() -> String {
     TEMPLATE.to_string()
 }
 
-/// Writes the template; refuses to replace an existing file unless `force`.
+/// The macOS account's full name (`id -F`); `None` on other platforms or when the lookup fails.
+fn account_full_name() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("id").arg("-F").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The template with `owner_name` pre-filled when `name` is given.
+fn template_with_owner(name: Option<&str>) -> String {
+    let t = template();
+    match name {
+        Some(n) => {
+            let quoted = toml::Value::String(n.to_string()).to_string();
+            t.replacen("\nowner_name = \"\"\n", &format!("\nowner_name = {quoted}\n"), 1)
+        }
+        None => t,
+    }
+}
+
+/// Writes the template, with `owner_name` pre-filled from the account's full name when known;
+/// refuses to replace an existing file unless `force`.
 pub fn write_template(path: &Path, force: bool) -> Result<()> {
+    write_template_with(path, force, account_full_name)
+}
+
+fn write_template_with(path: &Path, force: bool, owner_lookup: impl FnOnce() -> Option<String>) -> Result<()> {
     if path.exists() && !force {
         bail!("{} already exists; use --force to overwrite it", path.display());
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    std::fs::write(path, template()).with_context(|| format!("cannot write {}", path.display()))
+    std::fs::write(path, template_with_owner(owner_lookup().as_deref())).with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -111,14 +143,36 @@ mod tests {
     fn write_template_creates_parents_and_refuses_overwrite() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("a/b/config.toml");
-        write_template(&p, false).unwrap();
+        write_template_with(&p, false, || None).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), template());
         std::fs::write(&p, "mine").unwrap();
-        let e = write_template(&p, false).unwrap_err().to_string();
+        let e = write_template_with(&p, false, || None).unwrap_err().to_string();
         assert!(e.contains("already exists") && e.contains("--force"), "{e}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine");
-        write_template(&p, true).unwrap();
+        write_template_with(&p, true, || None).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), template());
+    }
+
+    #[test]
+    fn owner_name_is_prefilled_from_the_lookup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        write_template_with(&p, false, || Some("Rodion \"Rodya\" Raskolnikov".to_string())).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("\nowner_name = \"\"\n"), "{text}");
+        let filled = text
+            .replace("\nowner_emails = []\n", "\nowner_emails = [\"rodion.raskolnikov@example.com\"]\n")
+            .replace("\nnotes_repo_path = \"\"\n", "\nnotes_repo_path = \"/n\"\n");
+        std::fs::write(&p, filled).unwrap();
+        assert_eq!(load_config(&p).unwrap().owner_name, "Rodion \"Rodya\" Raskolnikov");
+    }
+
+    #[test]
+    fn owner_name_stays_blank_when_the_lookup_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        write_template_with(&p, false, || None).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("\nowner_name = \"\"\n"));
     }
 
     #[test]

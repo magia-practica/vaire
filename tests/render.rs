@@ -16,7 +16,7 @@ use SourceName::{ClaudeMeetings, Gemini, Granola, Yogurt};
 
 const KEY_ORDER: [&str; 24] = [
     "title", "date", "start", "end", "duration_minutes", "timezone", "organizer",
-    "attendees", "kevin_invited", "kevin_response", "kevin_attended",
+    "attendees", "owner_invited", "owner_response", "owner_attended",
     "attendance_evidence", "meeting_link", "calendar_event_id", "unscheduled",
     "sources", "source_links", "source_status", "has_transcript", "transcript",
     "transcript_source", "tags", "status", "updated",
@@ -88,8 +88,8 @@ fn basic_fixture() -> Meeting {
         meeting_link: opt("meeting_link"),
         calendar_event_id: opt("calendar_event_id"),
         unscheduled: meta["unscheduled"].as_bool().unwrap(),
-        kevin_invited: meta["kevin_invited"].as_bool().unwrap(),
-        kevin_response: opt("kevin_response"),
+        owner_invited: meta["owner_invited"].as_bool().unwrap(),
+        owner_response: opt("owner_response"),
         signals: serde_json::from_value(meta["attendance_signals"].clone()).unwrap(),
         source_ids: meta["source_ids"]
             .as_object()
@@ -187,7 +187,7 @@ fn front_matter_values() {
     assert_eq!(fstr(&fm, "date"), "2026-12-02");
     assert_eq!(fstr(&fm, "start"), "2026-12-02T12:00:00-07:00");
     assert_eq!(fget(&fm, "duration_minutes").as_i64(), Some(30));
-    assert_eq!(fget(&fm, "kevin_attended").as_bool(), Some(true));
+    assert_eq!(fget(&fm, "owner_attended").as_bool(), Some(true));
     assert_eq!(fget(&fm, "tags"), &serde_norway::to_value(vec!["meeting"]).unwrap());
     assert_eq!(fstr(&fm, "transcript"), "verbatim");
     assert_eq!(fget(&fm, "has_transcript").as_bool(), Some(true));
@@ -285,10 +285,28 @@ fn my_notes_preserved_verbatim() {
 fn callout_first_when_not_present() {
     let mut m = basic_fixture();
     m.signals.clear();
-    m.kevin_response = Some("declined".into());
+    m.owner_response = Some("declined".into());
     let out = render(&m, None);
-    assert!(body(&out).lines().next().unwrap().starts_with("> [!note] Kevin was not present"));
-    assert_eq!(fget(&front(&out), "kevin_attended").as_bool(), Some(false));
+    assert!(body(&out).lines().next().unwrap().starts_with("> [!note] Rodion was not present (declined)"));
+    assert_eq!(fget(&front(&out), "owner_attended").as_bool(), Some(false));
+}
+
+#[test]
+fn callout_uses_the_configured_display_name() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("config.toml");
+    std::fs::write(
+        &p,
+        "notes_repo_path = \"/tmp/notes\"\nowner_name = \"Rodion Raskolnikov\"\nowner_display_name = \"Rodya\"\n\
+         owner_emails = [\"rodion.raskolnikov@example.com\"]\ntimezone = \"America/Los_Angeles\"\n",
+    )
+    .unwrap();
+    let c = load_config(&p).unwrap();
+    let mut m = basic_fixture();
+    m.signals.clear();
+    m.owner_response = None;
+    let out = render_meeting(&m, &c, now(), None).unwrap();
+    assert_eq!(body(&out).lines().next().unwrap(), "> [!note] Rodya's attendance is unknown");
 }
 
 #[test]
@@ -450,10 +468,10 @@ fn rerender_with_existing_roundtrips_checked() {
 #[test]
 fn needs_action_maps_to_none() {
     let mut m = basic_fixture();
-    m.kevin_response = Some("needsAction".into());
-    assert_eq!(fstr(&front(&render(&m, None)), "kevin_response"), "none");
-    m.kevin_response = Some("tentative".into());
-    assert_eq!(fstr(&front(&render(&m, None)), "kevin_response"), "tentative");
+    m.owner_response = Some("needsAction".into());
+    assert_eq!(fstr(&front(&render(&m, None)), "owner_response"), "none");
+    m.owner_response = Some("tentative".into());
+    assert_eq!(fstr(&front(&render(&m, None)), "owner_response"), "tentative");
 }
 
 // ---------------------------------------------------------------- keep (Python carry)

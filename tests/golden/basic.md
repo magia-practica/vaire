@@ -23,9 +23,9 @@ attendees:
   email: bob.sample@example.com
   link: '[[Bob Sample]]'
   response: tentative
-kevin_invited: true
-kevin_response: accepted
-kevin_attended: true
+owner_invited: true
+owner_response: accepted
+owner_attended: true
 attendance_evidence:
 - granola_captured_by_me
 - spoke_in_transcript

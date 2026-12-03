@@ -229,11 +229,11 @@ pub fn render_meeting_with_status(
         return Err(RenderError::MissingTranscript { key: m.key.clone() });
     }
 
-    let (attended, evidence) = resolve_attendance(&m.signals, m.kevin_response.as_deref());
+    let (attended, evidence) = resolve_attendance(&m.signals, m.owner_response.as_deref());
     let disposition = transcript_disposition(m.transcript.as_ref());
 
     let mut parts: Vec<String> = Vec::new();
-    if let Some(c) = attendance_callout(attended, m.kevin_response.as_deref(), &evidence) {
+    if let Some(c) = attendance_callout(&cfg.owner_short_name(), attended, m.owner_response.as_deref(), &evidence) {
         parts.push(format!("{c}\n"));
     }
     let list = |lines: Vec<String>| if lines.is_empty() { NONE_RECORDED.to_string() } else { lines.join("\n") };
@@ -322,12 +322,12 @@ pub fn render_meeting_with_status(
         timezone: tz.name().to_string(),
         organizer: m.organizer.as_ref().map(|a| person(a, &m.participants)),
         attendees: m.attendees.iter().map(|a| person(a, &m.participants)).collect(),
-        kevin_invited: m.kevin_invited,
-        kevin_response: match m.kevin_response.as_deref() {
+        owner_invited: m.owner_invited,
+        owner_response: match m.owner_response.as_deref() {
             None | Some("needsAction") => "none".into(),
             Some(r) => r.into(),
         },
-        kevin_attended: match attended {
+        owner_attended: match attended {
             Attended::Yes => Some(true),
             Attended::No => Some(false),
             Attended::Unknown => None,

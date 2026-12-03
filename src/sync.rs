@@ -414,8 +414,8 @@ struct Head {
     meeting_link: Option<String>,
     calendar_event_id: Option<String>,
     unscheduled: bool,
-    kevin_invited: bool,
-    kevin_response: Option<String>,
+    owner_invited: bool,
+    owner_response: Option<String>,
 }
 
 fn head_from_front(ex: &ExistingFile) -> Option<Head> {
@@ -431,8 +431,8 @@ fn head_from_front(ex: &ExistingFile) -> Option<Head> {
         meeting_link: str_of(f.get("meeting_link")),
         calendar_event_id: str_of(f.get("calendar_event_id")),
         unscheduled: f.get("unscheduled").and_then(Value::as_bool).unwrap_or(true),
-        kevin_invited: f.get("kevin_invited").and_then(Value::as_bool).unwrap_or(false),
-        kevin_response: str_of(f.get("kevin_response")).filter(|r| r != "none"),
+        owner_invited: f.get("owner_invited").or_else(|| f.get("kevin_invited")).and_then(Value::as_bool).unwrap_or(false),
+        owner_response: str_of(f.get("owner_response").or_else(|| f.get("kevin_response"))).filter(|r| r != "none"),
     })
 }
 
@@ -508,9 +508,9 @@ fn build(run: &Run, state: &State, a: &Assembled, now: DateTime<FixedOffset>) ->
             meeting_link: e.meeting_link.clone(),
             calendar_event_id: Some(e.key.clone()),
             unscheduled: false,
-            kevin_invited: is_owner_email(cfg, e.organizer.as_ref().and_then(|o| o.email.as_deref()))
+            owner_invited: is_owner_email(cfg, e.organizer.as_ref().and_then(|o| o.email.as_deref()))
                 || e.attendees.iter().any(|x| is_owner_email(cfg, x.email.as_deref())),
-            kevin_response: e.self_response.clone(),
+            owner_response: e.self_response.clone(),
         },
         None if !a.parts.is_empty() => {
             let mut attendees = Vec::new();
@@ -524,12 +524,12 @@ fn build(run: &Run, state: &State, a: &Assembled, now: DateTime<FixedOffset>) ->
                 start: a.start(),
                 end: a.end(),
                 organizer: None,
-                kevin_invited: attendees.iter().any(|x| is_owner_email(cfg, x.email.as_deref())),
+                owner_invited: attendees.iter().any(|x| is_owner_email(cfg, x.email.as_deref())),
                 attendees,
                 meeting_link: None,
                 calendar_event_id: None,
                 unscheduled: true,
-                kevin_response: None,
+                owner_response: None,
             }
         }
         None => match ex.and_then(head_from_front) {
@@ -659,8 +659,8 @@ fn build(run: &Run, state: &State, a: &Assembled, now: DateTime<FixedOffset>) ->
         meeting_link: head.meeting_link,
         calendar_event_id: head.calendar_event_id,
         unscheduled: head.unscheduled,
-        kevin_invited: head.kevin_invited,
-        kevin_response: head.kevin_response,
+        owner_invited: head.owner_invited,
+        owner_response: head.owner_response,
         signals,
         source_ids,
         source_links,
@@ -1032,4 +1032,35 @@ pub fn check_notes_root(cfg: &Config) -> Result<()> {
     let p: &Path = &cfg.notes_repo_path;
     anyhow::ensure!(p.is_dir(), "notes_repo_path {} is not a directory", p.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod head_tests {
+    use super::*;
+
+    fn head(front: &str) -> Head {
+        let text = format!("---\ntitle: T\nstart: 2026-12-02T10:00:00-08:00\n{front}---\n\nbody\n");
+        head_from_front(&parse_existing(&text)).unwrap()
+    }
+
+    #[test]
+    fn reads_the_owner_keys() {
+        let h = head("owner_invited: true\nowner_response: accepted\n");
+        assert!(h.owner_invited);
+        assert_eq!(h.owner_response.as_deref(), Some("accepted"));
+    }
+
+    #[test]
+    fn falls_back_to_the_legacy_kevin_keys() {
+        let h = head("kevin_invited: true\nkevin_response: declined\n");
+        assert!(h.owner_invited);
+        assert_eq!(h.owner_response.as_deref(), Some("declined"));
+    }
+
+    #[test]
+    fn new_keys_win_over_legacy_keys() {
+        let h = head("owner_invited: false\nowner_response: tentative\nkevin_invited: true\nkevin_response: declined\n");
+        assert!(!h.owner_invited);
+        assert_eq!(h.owner_response.as_deref(), Some("tentative"));
+    }
 }
