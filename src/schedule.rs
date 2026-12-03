@@ -7,7 +7,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
-pub const LABEL: &str = "io.github.codefriar.vaire";
+pub const LABEL: &str = "com.ignotietquasiocculti.vaire";
+/// The label (and plist name) used before the bundle ID changed; an upgrade removes this job.
+pub const LEGACY_LABEL: &str = "io.github.codefriar.vaire";
 pub const INTERVAL_SECS: u32 = 3600;
 const TASK_NAME: &str = "vaire";
 
@@ -53,6 +55,22 @@ pub fn plist_path_env(xml: &str) -> Option<String> {
 
 pub fn plist_path() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+}
+
+pub fn legacy_plist_path() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join("Library/LaunchAgents").join(format!("{LEGACY_LABEL}.plist")))
+}
+
+/// Boots out the pre-rename launch agent and deletes its plist, so two jobs never run. A job
+/// that is not loaded is the normal case, so a failed bootout is ignored. Returns whether a
+/// plist was deleted.
+pub fn remove_legacy_agent(run: &mut dyn FnMut(&[&str]) -> Launchctl, domain: &str, legacy_plist: &Path) -> Result<bool> {
+    run(&["bootout", &format!("{domain}/{LEGACY_LABEL}")]);
+    match std::fs::remove_file(legacy_plist) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot remove {}", legacy_plist.display())),
+    }
 }
 
 pub struct Launchctl {
@@ -311,15 +329,31 @@ fn install_macos(plan: Option<Plan>) -> Result<()> {
     let uid = String::from_utf8(Command::new("id").arg("-u").output().context("could not run id")?.stdout)?.trim().to_string();
     let domain = format!("gui/{uid}");
     let target = format!("{domain}/{LABEL}");
+    let mut run = |args: &[&str]| match Command::new("launchctl").args(args).stdin(Stdio::null()).output() {
+        Ok(o) => Launchctl { ok: o.status.success(), text: String::from_utf8_lossy(&o.stderr).into_owned() },
+        Err(_) => Launchctl { ok: false, text: String::new() },
+    };
+    let legacy = legacy_plist_path().context("cannot find the home directory")?;
     let Some(plan) = plan else {
-        let _ = status("launchctl", &["bootout", &target]);
+        run(&["bootout", &target]);
+        let removed_legacy = remove_legacy_agent(&mut run, &domain, &legacy)?;
+        if removed_legacy {
+            println!("removed {}", legacy.display());
+        }
         match std::fs::remove_file(&plist) {
             Ok(()) => println!("removed {}", plist.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("no schedule installed"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !removed_legacy {
+                    println!("no schedule installed");
+                }
+            }
             Err(e) => return Err(e).with_context(|| format!("cannot remove {}", plist.display())),
         }
         return Ok(());
     };
+    if remove_legacy_agent(&mut run, &domain, &legacy)? {
+        println!("removed the old schedule {}", legacy.display());
+    }
     let current = std::env::current_exe().context("cannot find the running executable")?;
     let exe = resolve_app_exe(&current, Some(&home), &|p| p.is_file())?;
     let log_dir = crate::logging::log_dir().context("cannot find the log directory")?;
@@ -329,10 +363,6 @@ fn install_macos(plan: Option<Plan>) -> Result<()> {
     let path_env = path_env_with(&launchd_path_env(&home), runner_dir(&plan.cfg).as_deref());
     std::fs::write(&plist, launchd_plist(&exe, &log_dir, &path_env, plan.baked.as_deref()))
         .with_context(|| format!("cannot write {}", plist.display()))?;
-    let mut run = |args: &[&str]| match Command::new("launchctl").args(args).stdin(Stdio::null()).output() {
-        Ok(o) => Launchctl { ok: o.status.success(), text: String::from_utf8_lossy(&o.stderr).into_owned() },
-        Err(_) => Launchctl { ok: false, text: String::new() },
-    };
     reload_agent(&mut run, &mut std::thread::sleep, &domain, &plist.to_string_lossy())?;
     println!("installed {} (runs {} sync hourly)", plist.display(), exe.display());
     Ok(())
@@ -415,7 +445,7 @@ mod tests {
         let exe = Path::new("/Applications/Vaire.app/Contents/MacOS/vaire");
         let xml = launchd_plist(exe, Path::new("/Users/k/Library/Logs/vaire"), "/usr/bin:/bin", None);
         well_formed(&xml);
-        assert!(xml.contains("<key>Label</key>\n    <string>io.github.codefriar.vaire</string>"), "{xml}");
+        assert!(xml.contains("<key>Label</key>\n    <string>com.ignotietquasiocculti.vaire</string>"), "{xml}");
         assert!(xml.contains(
             "<key>ProgramArguments</key>\n    <array>\n        <string>/Applications/Vaire.app/Contents/MacOS/vaire</string>\n        <string>sync</string>\n    </array>"
         ), "{xml}");
@@ -581,6 +611,31 @@ mod tests {
             reload_agent(&mut run, &mut |_| slept += 1, "gui/501", "/p.plist")
         };
         (r, log, slept)
+    }
+
+    #[test]
+    fn legacy_agent_is_booted_out_and_its_plist_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let plist = d.path().join(format!("{LEGACY_LABEL}.plist"));
+        std::fs::write(&plist, "<plist/>").unwrap();
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let mut run = |a: &[&str]| {
+            cmds.push(a.iter().map(|s| s.to_string()).collect());
+            Launchctl { ok: true, text: String::new() }
+        };
+        assert!(remove_legacy_agent(&mut run, "gui/501", &plist).unwrap());
+        assert_eq!(cmds, vec![vec!["bootout".to_string(), "gui/501/io.github.codefriar.vaire".to_string()]]);
+        assert!(!plist.exists());
+        // Already gone: still booted out (it may be loaded), nothing to delete, no error.
+        let mut run = |_: &[&str]| Launchctl { ok: false, text: "Could not find service".into() };
+        assert!(!remove_legacy_agent(&mut run, "gui/501", &plist).unwrap());
+    }
+
+    #[test]
+    fn legacy_and_current_plist_paths_differ() {
+        assert_ne!(legacy_plist_path(), plist_path());
+        assert!(legacy_plist_path().unwrap().ends_with("io.github.codefriar.vaire.plist"));
+        assert!(plist_path().unwrap().ends_with("com.ignotietquasiocculti.vaire.plist"));
     }
 
     #[test]
