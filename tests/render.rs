@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, FixedOffset};
 use serde_norway::{Mapping, Value};
-use vaire::config::{load_config, Config};
+use vaire::config::{load_config, Config, ExtractionMode};
 use vaire::markdown::demote::demote_headings;
 use vaire::markdown::existing::{parse_existing, parse_lists, ExistingFile};
 use vaire::markdown::render::{
@@ -822,4 +822,48 @@ fn lists_round_trip_through_render() {
     again.decisions = lists.decisions;
     again.deadlines = lists.deadlines;
     assert_eq!(render(&again, Some(&parse_existing(&first))), first);
+}
+
+// ---------------------------------------------------------------- extraction off
+
+fn off_cfg() -> Config {
+    let mut c = cfg();
+    c.extraction.mode = ExtractionMode::Off;
+    c
+}
+
+fn empty_lists(mut m: Meeting) -> Meeting {
+    m.action_items.clear();
+    m.decisions.clear();
+    m.deadlines.clear();
+    m
+}
+
+#[test]
+fn off_mode_new_file_has_no_extraction_sections() {
+    let m = empty_lists(basic_fixture());
+    let out = render_meeting(&m, &off_cfg(), now(), None).unwrap();
+    for h in ["## Action items", "## Decisions", "## Deadlines"] {
+        assert!(!out.contains(h), "{h} present:\n{out}");
+    }
+    assert!(!out.contains("_None recorded._"));
+    assert!(out.contains("## Notes"), "notes still present");
+    assert!(out.contains("## Transcript"), "transcript still present");
+}
+
+#[test]
+fn off_mode_keeps_existing_sections_and_ticks() {
+    let existing = "---\nstatus: open\n---\n## Action items\n- [x] Send the draft to Sonya — [[Rodion Raskolnikov]] ✅ 2026-12-03\n\n\
+                    ## Decisions\n_None recorded._\n\n## My notes\n";
+    let parsed = parse_existing(existing);
+    let lists = parse_lists(existing);
+    let mut m = empty_lists(basic_fixture());
+    m.action_items = lists.action_items;
+    m.decisions = lists.decisions;
+    m.deadlines = lists.deadlines;
+    let out = render_meeting(&m, &off_cfg(), now(), Some(&parsed)).unwrap();
+    assert!(out.contains("- [x] Send the draft to Sonya"), "{out}");
+    assert!(!out.contains("- [ ] Send the draft"), "tick not reset");
+    assert!(out.contains("## Decisions"), "an existing heading stays even when empty");
+    assert!(!out.contains("## Deadlines"), "a heading the file never had stays out");
 }

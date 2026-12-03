@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Once};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use vaire::calendar::{CalendarEvent, CalendarProvider};
-use vaire::config::{load_config, Config};
+use vaire::config::{load_config, Config, ExtractionMode};
 use vaire::extract::{ExtractError, Extraction, Extractor};
 use vaire::model::{ActionItem, Attendee, Decision, Signal, SourceName, SourceStatus, Transcript};
 use vaire::sources::{Candidate, Fetched, Source, SourceError};
@@ -279,6 +279,8 @@ struct Run {
     sources: Vec<FakeSource>,
     events: Vec<CalendarEvent>,
     extractor: FakeExtractor,
+    mode: ExtractionMode,
+    blocked: Option<String>,
     hook: Option<Hook>,
     log: Log,
     calendar_calls: Arc<Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>>,
@@ -291,6 +293,8 @@ impl Run {
             sources: vec![],
             events,
             extractor: FakeExtractor { calls: Arc::new(AtomicUsize::new(0)), fail: false },
+            mode: ExtractionMode::Claude,
+            blocked: None,
             hook: None,
             log: Log::default(),
             calendar_calls: Arc::default(),
@@ -315,6 +319,8 @@ impl Run {
             git: true,
             state_dir: h.state_dir.clone(),
             not_installed: self.not_installed,
+            extraction: self.mode,
+            extraction_blocked: self.blocked,
         }
     }
 }
@@ -1183,4 +1189,87 @@ async fn failed_pull_without_claude_meetings_still_advances() {
     let st = load_state(&h.root).unwrap();
     assert_eq!(st.last_successful_run, Some(now()));
     assert_eq!(st.backfill_cursor, Some(day(2026, 11, 1)));
+}
+
+// ------------------------------------------------------------------ extraction modes
+
+/// An extractor that must never run.
+struct PanicExtractor;
+
+impl Extractor for PanicExtractor {
+    fn extract(&self, _: &BTreeMap<SourceName, String>, _: &Config) -> Result<Extraction, ExtractError> {
+        panic!("the extractor must not be called");
+    }
+}
+
+fn panicking_deps(r: Run, h: &H, mode: ExtractionMode, blocked: Option<String>) -> Deps {
+    let mut d = r.deps(h);
+    d.extractor = Arc::new(PanicExtractor);
+    d.extraction = mode;
+    d.extraction_blocked = blocked;
+    d
+}
+
+#[tokio::test]
+async fn off_mode_never_calls_the_extractor_and_finalizes() {
+    let mut h = harness("2026-11-01", 20, 6);
+    h.cfg.extraction.mode = ExtractionMode::Off;
+    set_last_run(&h, t("2026-11-28T12:00:00-08:00"));
+    let deps = panicking_deps(old_meeting_run(false), &h, ExtractionMode::Off, None);
+    let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
+    assert_eq!(rep.written, 1, "{rep:?}");
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    let e = load_state(&h.root).unwrap().index["evt9_20261129T180000Z"].clone();
+    assert_eq!(e.status, "final");
+    assert!(e.complete);
+    let text = only_file(&h);
+    assert!(!text.contains("## Action items"), "{text}");
+}
+
+#[tokio::test]
+async fn off_then_on_with_unchanged_notes_keeps_lists() {
+    let mut h = harness("2026-11-01", 20, 6);
+    let r1 = two_source_run("granola notes one");
+    let calls = r1.extractor.calls.clone();
+    sync(&h, r1, now(), 0).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(only_file(&h).contains("Send the synthetic report"));
+
+    h.cfg.extraction.mode = ExtractionMode::Off;
+    let r2 = two_source_run("granola notes one");
+    let deps = panicking_deps(r2, &h, ExtractionMode::Off, None);
+    run(&h.cfg, deps, now() + Duration::hours(1), 0).await.unwrap();
+    assert!(only_file(&h).contains("Send the synthetic report"), "kept in off mode");
+
+    h.cfg.extraction.mode = ExtractionMode::Claude;
+    let mut r3 = two_source_run("granola notes one");
+    r3.extractor.calls = calls.clone();
+    sync(&h, r3, now() + Duration::hours(2), 0).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged notes: no re-extraction after off");
+    assert!(only_file(&h).contains("Send the synthetic report"));
+}
+
+#[tokio::test]
+async fn blocked_extraction_reports_once_and_does_not_finalize() {
+    let h = harness("2026-11-01", 20, 6);
+    set_last_run(&h, t("2026-11-28T12:00:00-08:00"));
+    let msg = "extraction: no Anthropic API key stored; run `vaire auth anthropic`".to_string();
+    let r = Run::new(vec![
+        event("evt9_20261129T180000Z", "Old one", "2026-11-29T10:00:00-08:00"),
+        event("evt8_20261129T200000Z", "Other", "2026-11-29T12:00:00-08:00"),
+    ])
+    .source(
+        Gemini,
+        vec![
+            ok(cand(Gemini, "doc9", "Old one", "2026-11-29T10:00:00-08:00"), "old gemini notes"),
+            ok(cand(Gemini, "doc8", "Other", "2026-11-29T12:00:00-08:00"), "other gemini notes"),
+        ],
+    );
+    let deps = panicking_deps(r, &h, ExtractionMode::Api, Some(msg.clone()));
+    let rep = run(&h.cfg, deps, now(), 0).await.unwrap();
+    assert_eq!(rep.errors, vec![msg], "{rep:?}");
+    assert!(!rep.degraded);
+    let st = load_state(&h.root).unwrap();
+    assert_eq!(st.index.len(), 2, "{:?}", st.index.keys().collect::<Vec<_>>());
+    assert!(st.index.values().all(|e| e.status != "final" && !e.complete), "{:?}", st.index);
 }

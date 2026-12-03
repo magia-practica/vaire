@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_norway::Value;
 
 use crate::calendar::{CalendarEvent, CalendarProvider};
-use crate::config::{CalendarProviderKind, Config};
+use crate::config::{CalendarProviderKind, Config, ExtractionMode};
 use crate::extract::{input_hash_from_digests, notes_digest, tidy_extraction, ClaudeCli, Extraction, Extractor};
 use crate::git::{Git, PullOutcome};
 use crate::markdown::existing::{parse_existing, parse_lists, ExistingFile};
@@ -44,6 +44,11 @@ pub struct Deps {
     pub state_dir: PathBuf,
     /// Enabled sources left out because their program is not installed (reported, not degraded).
     pub not_installed: Vec<SourceName>,
+    /// Which extraction mode the run follows. `Off` never calls the extractor.
+    pub extraction: ExtractionMode,
+    /// Why extraction can't run this time (API mode without a usable key). When set, no meeting
+    /// is extracted and the message is reported once per run.
+    pub extraction_blocked: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -133,13 +138,34 @@ pub fn deps_from_config(cfg: &Config) -> Result<Deps> {
         CalendarProviderKind::Eventkit => anyhow::bail!("calendar.provider = \"eventkit\" is only available on macOS"),
     };
 
+    let mut extraction_blocked = None;
+    let extractor: Arc<dyn Extractor + Send + Sync> = match cfg.extraction.mode {
+        // `Off` keeps an extractor that is never called.
+        ExtractionMode::Claude | ExtractionMode::Off => Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() }),
+        ExtractionMode::Api => match crate::auth::anthropic::get_key() {
+            Ok(Some(key)) => Arc::new(crate::extract_api::AnthropicApi::new(key)),
+            Ok(None) => {
+                extraction_blocked =
+                    Some("extraction: no Anthropic API key stored; run `vaire auth anthropic`".to_string());
+                Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() })
+            }
+            Err(_) => {
+                // The underlying error text is never shown.
+                extraction_blocked = Some("extraction: the credential store is unavailable".to_string());
+                Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() })
+            }
+        },
+    };
+
     Ok(Deps {
         sources,
         calendar,
-        extractor: Arc::new(ClaudeCli { command: cfg.extraction.runner.clone() }),
+        extractor,
         git: true,
         state_dir: default_state_dir(),
         not_installed,
+        extraction: cfg.extraction.mode,
+        extraction_blocked,
     })
 }
 
@@ -703,10 +729,17 @@ async fn extract(run: &Run<'_>, b: &mut Built, errors: &mut Vec<String>) -> (boo
         let p = b.existing_text.as_deref().map(parse_lists).unwrap_or_default();
         Extraction { action_items: p.action_items, decisions: p.decisions, deadlines: p.deadlines }
     };
-    let (ok, lists, new_hash) = if b.existing_text.is_some() && b.prior_hash.as_deref() == Some(hash.as_str()) {
+    let (ok, lists, new_hash) = if run.deps.extraction == ExtractionMode::Off {
+        // Nothing to extract; the lists and the stored hash stay as they are, and the meeting
+        // counts as extracted so it still finalizes on schedule.
+        (true, previous(), None)
+    } else if b.existing_text.is_some() && b.prior_hash.as_deref() == Some(hash.as_str()) {
         (true, previous(), None)
     } else if inputs.values().all(|t| t.trim().is_empty()) {
         (true, Extraction::default(), Some(hash))
+    } else if run.deps.extraction_blocked.is_some() {
+        // The run reports the reason once; the meeting is not extracted, so it can't finalize.
+        (false, previous(), None)
     } else {
         let extractor = run.deps.extractor.clone();
         let cfg = run.cfg.clone();
@@ -768,6 +801,11 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
         }
         Err(e) => return Err(e).with_context(|| format!("cannot lock {}", lock_path.display())),
     };
+
+    // Reported once per run, not per meeting. Not a degraded run.
+    if let Some(msg) = &deps.extraction_blocked {
+        report.errors.push(msg.clone());
+    }
 
     let root = cfg.notes_repo_path.clone();
     let mut git = deps.git.then(|| Git::new(&root));
