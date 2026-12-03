@@ -1,0 +1,206 @@
+name: release
+
+# Builds Vairë for macOS, Windows and Linux.
+#
+# - Pushing a tag like v0.2.0 builds everything and creates a *draft* GitHub
+#   release with the files and their SHA-256 sums. Nothing is public until a
+#   maintainer publishes the draft.
+# - Running it by hand (workflow_dispatch) builds and, when the signing secrets
+#   are available, signs and notarizes too, but publishes nothing. Use it to
+#   check a release before tagging.
+#
+# Every job runs on GitHub-hosted runners: the macOS job imports the Developer
+# ID certificate into a throwaway keychain on a throwaway machine, so the
+# certificate never lands on the org's persistent self-hosted runners.
+#
+# The signing secrets live in the `release` environment, which should only
+# allow the main branch and v* tags.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  version:
+    name: check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        name: Cargo.toml, Info.plist and the tag agree
+        run: |
+          cargo_v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          for key in CFBundleShortVersionString CFBundleVersion; do
+            plist_v="$(grep -A1 "<key>$key</key>" macos/Info.plist | sed -n 's:.*<string>\(.*\)</string>.*:\1:p')"
+            if [ "$plist_v" != "$cargo_v" ]; then
+              echo "::error::macos/Info.plist $key is $plist_v but Cargo.toml says $cargo_v"
+              exit 1
+            fi
+          done
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$cargo_v" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_v"
+            exit 1
+          fi
+          echo "version=$cargo_v" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: linux (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 for an older glibc, so the binary runs on more distributions.
+          - { runner: ubuntu-22.04, arch: x86_64 }
+          - { runner: ubuntu-22.04-arm, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          name="vaire-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/release/vaire README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: windows (x86_64)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "vaire-${{ needs.version.outputs.version }}-windows-x86_64"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/vaire.exe, README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    name: macos (universal, signed and notarized)
+    needs: version
+    runs-on: macos-latest
+    environment: release
+    env:
+      VAIRE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Import the Developer ID certificate
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE_P12" ]; then
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::a tagged release must be signed; MACOS_CERTIFICATE_P12 is not set in the release environment"
+              exit 1
+            fi
+            echo "::warning::no signing certificate; building an ad-hoc signed, unnotarized dmg"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/vaire-signing.keychain-db"
+          kc_pw="$(openssl rand -hex 24)"
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+          p12="$RUNNER_TEMP/cert.p12"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$p12"
+          security import "$p12" -k "$kc" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
+          # Add the keychain to the search list so codesign can build the chain.
+          # shellcheck disable=SC2046 # one keychain path per word
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$id" ]; then
+            echo "::error::no 'Developer ID Application' identity in MACOS_CERTIFICATE_P12"
+            exit 1
+          fi
+          echo "VAIRE_SIGN_ID=$id" >> "$GITHUB_ENV"
+          echo "VAIRE_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+
+      - name: Build Vaire.app (Apple silicon + Intel)
+        env:
+          VAIRE_UNIVERSAL: "1"
+        run: scripts/build-macos-app.sh
+
+      - name: Package the dmg (notarize and staple when signed)
+        env:
+          APPLE_ID: ${{ env.VAIRE_SIGN_ID && secrets.APPLE_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ env.VAIRE_SIGN_ID && secrets.APPLE_APP_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ env.VAIRE_SIGN_ID && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          if [ -n "${VAIRE_SIGN_ID:-}" ] && [ -z "$APPLE_ID" ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "::error::a tagged release must be notarized; set APPLE_ID, APPLE_APP_PASSWORD and APPLE_TEAM_ID"
+            exit 1
+          fi
+          scripts/package-macos-dmg.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: target/Vaire-*.dmg
+          if-no-files-found: error
+
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          if [ -n "${VAIRE_KEYCHAIN:-}" ]; then
+            security delete-keychain "$VAIRE_KEYCHAIN" || true
+          fi
+
+  publish:
+    name: draft the GitHub release
+    if: github.ref_type == 'tag'
+    needs: [version, linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes \
+            --title "Vairë ${{ needs.version.outputs.version }}"

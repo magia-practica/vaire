@@ -47,7 +47,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Self-hosted Windows: put the runner user's Cargo bin on PATH explicitly
       # instead of relying on the runner's .path file.
@@ -105,7 +105,7 @@ jobs:
       # Windows box has none, and actions/setup-python's macOS installer
       # insists on /Users/runner/hostedtoolcache. uv downloads Python into the
       # runner user's home and puts a venv's python on PATH.
-      - uses: astral-sh/setup-uv@v10.3.3 # no floating v10 tag is published
+      - uses: astral-sh/setup-uv@v10.4.2 # no floating v10 tag is published
         with:
           python-version: "3.12"
           activate-environment: true

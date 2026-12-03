@@ -269,11 +269,22 @@ This goes away once Vaire.app is signed with an Apple Developer ID. macOS then r
 cargo build
 cargo test
 scripts/build-macos-app.sh   # macOS: builds and signs target/Vaire.app
+scripts/package-macos-dmg.sh # macOS: wraps it in target/Vaire-<version>.dmg
 ```
 
 See [`CLAUDE.md`](CLAUDE.md) for the module layout and rules.
 
 Claude Meetings content is exported by an hourly cloud scheduled task that follows [`cloud/claude-meetings.md`](cloud/claude-meetings.md).
+
+### Cutting a release
+
+1. Set the new version in `Cargo.toml` and in both version strings in `macos/Info.plist`, and merge that to `main`.
+2. Optionally, run the `release` workflow by hand from the Actions tab. It builds, signs and notarizes everything but publishes nothing.
+3. Tag the merge and push the tag, for example `git tag v0.2.0` and then `git push origin v0.2.0`.
+
+The workflow checks that the tag matches the version, then builds a signed, notarized and stapled `.dmg` for macOS (Apple silicon and Intel in one), a `.zip` for Windows and `.tar.gz` files for Linux on x86_64 and ARM. It puts them in a draft release with their SHA-256 sums. Read the draft over and publish it.
+
+The signing secrets live in the repository's `release` environment: `MACOS_CERTIFICATE_P12` (a base64-encoded Developer ID Application certificate), `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`.
 
 ### Settings reference
 
