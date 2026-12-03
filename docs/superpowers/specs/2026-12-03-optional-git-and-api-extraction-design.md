@@ -22,7 +22,7 @@ Project 1 must not depend on 2 or 3. But its new pieces (storing the API key, th
 - **Any folder can be the notes folder.** That includes a plain folder, an Obsidian vault, or a folder synced by Dropbox, iCloud or OneDrive. Git is used only when the folder is a git repository.
 - **Extraction works without the `claude` CLI**, using an Anthropic API key the user pastes in once.
 - **Extraction can be turned off.** Notes are still written, just without the action items, decisions and deadlines summary.
-- **The README has plain-language guides** for (a) keeping notes in a private GitHub repository and (b) getting and adding an Anthropic API key.
+- **The README has plain-language guides** for (a) keeping notes in a private GitHub repository, (b) getting and adding an Anthropic API key, and (c) building and installing Vairë on Windows and Linux, which have no downloads until project 3.
 
 ## Non-goals
 
@@ -122,7 +122,7 @@ The Claude Meetings source reads files the cloud exporter pushes to the notes re
 
 ### User guides (README)
 
-Two new sections, written for non-developers and run through the humanizer like the rest of the README:
+Three new sections, written for non-developers and run through the humanizer like the rest of the README:
 
 1. **"Keeping your notes in a private GitHub repository (optional)."**
    - What it gives you: history and an off-machine backup.
@@ -136,6 +136,26 @@ Two new sections, written for non-developers and run through the humanizer like 
    - Setting `mode = "api"` under `[extraction]`, then `vaire doctor`.
    - Removing the key with `vaire auth anthropic --remove`.
    - Never pasting the key into the settings file.
+
+3. **"Installing on Windows" and "Installing on Linux."** These replace the README's current one-line "Someone comfortable with Rust can build it" note. The steps are for a non-developer and use `cargo install`, so there is no clone and no separate git install. The program lands in Cargo's bin folder, which rustup puts on PATH, and the schedule runs it from there.
+   - **Windows:**
+     1. Download `rustup-init.exe` from rustup.rs and run it, accepting the defaults. If it offers to install the Visual Studio C++ build tools, accept. Otherwise install "Build Tools for Visual Studio" with the "Desktop development with C++" workload first. The guide says which.
+     2. Open a new PowerShell window.
+     3. Run `cargo install --git https://github.com/magia-practica/vaire --locked`.
+     4. Check it with `vaire --version`, or the nearest existing command if there is no `--version`.
+     5. The program is `%USERPROFILE%\.cargo\bin\vaire.exe`.
+   - **Linux:**
+     1. Install a C compiler and curl: `sudo apt install build-essential curl` on Debian/Ubuntu, and the `dnf` equivalent on Fedora.
+     2. Install Rust with the rustup one-liner from rustup.rs, then open a new terminal.
+     3. Run the same `cargo install` line.
+     4. The program is `~/.cargo/bin/vaire`.
+     5. Vairë stores sign-ins in the desktop keyring (Secret Service: GNOME Keyring or KWallet). Headless machines without one can't store sign-ins, and the guide says so.
+   - **Updating:** run the same `cargo install` line with `--force`, then `vaire install-schedule` again.
+   - The commands in the guides are verified, not assumed:
+     - Linux steps are run start to finish in a fresh `ubuntu:24.04` container.
+     - Windows steps are run on a clean Windows machine or VM if one is available. Otherwise they run on a GitHub-hosted `windows-latest` runner, and the PR says which.
+     - Any extra package the build turns out to need, such as `cmake` or NASM for `aws-lc-sys`, goes into the guide.
+     - The README also says to come back for the installers once they're on the Releases page (project 3).
 
 The settings reference lists `extraction.mode`.
 
