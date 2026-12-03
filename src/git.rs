@@ -112,6 +112,11 @@ impl Git {
             .output();
         let Ok(out) = out else { return unknown() };
         if !out.status.success() {
+            // A `.git` that git cannot use (such as a file naming a missing gitdir) is a damaged
+            // repository, not a plain folder: take the full git path and report git's errors.
+            if self.root.join(".git").exists() {
+                return RepoKind::Remote;
+            }
             let err = String::from_utf8_lossy(&out.stderr);
             return if err.contains("not a git repository") || err.contains("work tree") {
                 RepoKind::NotRepo
@@ -133,6 +138,25 @@ impl Git {
         } else {
             RepoKind::NoRemote
         }
+    }
+
+    /// The top folder of a repository that contains the root without being the root itself
+    /// (`kind()` is `NotRepo` then). Used by `doctor` to tell this apart from a plain folder.
+    pub fn enclosing_toplevel(&self) -> Option<PathBuf> {
+        let out = Command::new(&self.program)
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let top = std::fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim()).ok()?;
+        let root = std::fs::canonicalize(&self.root).ok()?;
+        (top != root).then_some(top)
     }
 
     pub fn has_remote(&self) -> bool {
@@ -316,6 +340,28 @@ mod tests {
             Git::new(&tmp.path().join("missing")).kind(),
             RepoKind::NotRepo
         );
+    }
+
+    #[test]
+    fn dangling_git_file_is_not_a_plain_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        assert_eq!(Git::new(tmp.path()).kind(), RepoKind::Remote);
+    }
+
+    #[test]
+    fn enclosing_toplevel_only_for_a_folder_inside_another_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(Git::new(&plain).enclosing_toplevel(), None);
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q"]);
+        let nested = repo.join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(Git::new(&nested).enclosing_toplevel(), Some(std::fs::canonicalize(&repo).unwrap()));
+        assert_eq!(Git::new(&repo).enclosing_toplevel(), None);
     }
 
     #[test]

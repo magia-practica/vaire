@@ -112,6 +112,13 @@ pub fn notes_repo_checks(root: &Path) -> Vec<Check> {
     let git = Git::new(root);
     let mut out = Vec::new();
     match git.kind() {
+        RepoKind::NotRepo if git.enclosing_toplevel().is_some() => {
+            out.push(Check::warn(
+                NAME,
+                "inside another git repository; Vairë won't commit there. Use the repository's top folder as notes_repo_path to version your notes",
+            ));
+            return out;
+        }
         RepoKind::NotRepo => {
             out.push(Check::ok(NAME, "not a git repository; notes are written but not versioned or backed up by Vairë"));
             return out;
@@ -387,6 +394,18 @@ mod tests {
         assert_eq!(n.text, "not a git repository; notes are written but not versioned or backed up by Vairë");
         let c = notes_repo_checks(&d.path().join("missing"));
         assert_eq!(find(&c, "notes repo").level, Level::Fail);
+    }
+
+    #[test]
+    fn folder_inside_another_repo_warns() {
+        let r = repo();
+        let nested = r.path().join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        let c = notes_repo_checks(&nested);
+        assert_eq!(c.len(), 1, "{c:?}");
+        let n = find(&c, "notes repo");
+        assert_eq!(n.level, Level::Warn);
+        assert!(n.text.starts_with("inside another git repository"), "{}", n.text);
     }
 
     #[test]
