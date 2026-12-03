@@ -1,0 +1,9 @@
+# Changelog
+
+## [0.1.0](https://github.com/magia-practica/vaire/compare/v0.1.0...v0.1.0) (2026-12-03)
+
+
+### Features
+
+* release-please releases with builds for macOS, Windows and Linux ([cc586a9](https://github.com/magia-practica/vaire/commit/cc586a9ff35addb005c525a88ad688c483564ee7))
+* release-please releases with builds for macOS, Windows and Linux ([0645141](https://github.com/magia-practica/vaire/commit/0645141185eb25bc1f9d719e7b402f1ba0347404))
