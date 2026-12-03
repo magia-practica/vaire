@@ -1273,3 +1273,35 @@ async fn blocked_extraction_reports_once_and_does_not_finalize() {
     assert_eq!(st.index.len(), 2, "{:?}", st.index.keys().collect::<Vec<_>>());
     assert!(st.index.values().all(|e| e.status != "final" && !e.complete), "{:?}", st.index);
 }
+
+#[tokio::test]
+async fn off_mode_with_changed_notes_keeps_ticks_and_hash() {
+    let mut h = harness("2026-11-01", 20, 6);
+    let r1 = two_source_run("granola notes one");
+    let calls = r1.extractor.calls.clone();
+    sync(&h, r1, now(), 0).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hash1 = load_state(&h.root).unwrap().index["evt1_20261202T180000Z"].extraction_hash.clone();
+    assert!(hash1.is_some());
+
+    // The user ticks the item. The edit is old enough not to count as a live edit.
+    let f = md_files(&h.root.join("meetings")).remove(0);
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.contains("- [ ] Send the synthetic report"), "{text}");
+    std::fs::write(&f, text.replace("- [ ] Send the synthetic report", "- [x] Send the synthetic report")).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs((now() - Duration::hours(1)).timestamp() as u64);
+    std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+
+    h.cfg.extraction.mode = ExtractionMode::Off;
+    let deps = panicking_deps(two_source_run("granola notes CHANGED"), &h, ExtractionMode::Off, None);
+    let rep = run(&h.cfg, deps, now() + Duration::hours(1), 0).await.unwrap();
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(rep.written, 1, "{rep:?}");
+
+    let out = only_file(&h);
+    assert!(out.contains("granola notes CHANGED"));
+    assert!(out.contains("- [x] Send the synthetic report"), "tick kept:\n{out}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no extraction in off mode");
+    let hash2 = load_state(&h.root).unwrap().index["evt1_20261202T180000Z"].extraction_hash.clone();
+    assert_eq!(hash2, hash1, "stored hash untouched");
+}
