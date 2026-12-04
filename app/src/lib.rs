@@ -2,6 +2,8 @@
 
 #[allow(dead_code)]
 pub mod cli;
+#[allow(dead_code)]
+pub mod config_edit;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
