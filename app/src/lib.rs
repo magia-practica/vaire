@@ -1,12 +1,14 @@
 //! The Vairë menu-bar app: a tray icon around the bundled `vaire` CLI.
 
 pub mod cli;
+pub mod commands;
 pub mod config_edit;
 pub mod menu;
+pub mod prefs;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -14,7 +16,9 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::cli::{Cli, SyncStart};
-use crate::menu::{menu_model, schedule_mismatch, with_already_syncing, Icon, MenuModel};
+use crate::menu::{
+    keep_already_syncing, menu_model, schedule_mismatch, with_already_syncing, Icon, MenuModel,
+};
 
 const TRAY_ID: &str = "vaire";
 const QUIT_ID: &str = "quit";
@@ -25,15 +29,67 @@ const CHECKS_ID: &str = "checks";
 const POLL: Duration = Duration::from_secs(5);
 
 /// Shared by the menu handlers and the polling thread.
-struct Shared {
+pub struct Shared {
     cli: Cli,
     state_dir: PathBuf,
     bundled: PathBuf,
-    /// Set when Sync now found a run already going; cleared when that run ends.
-    already_syncing: Mutex<bool>,
+    /// Set when Sync now found a run already going; cleared by `keep_already_syncing`.
+    already_syncing: Mutex<Option<AlreadySyncing>>,
     mismatch: Mutex<bool>,
 }
 
+struct AlreadySyncing {
+    since: Instant,
+    seen_running: bool,
+}
+
+pub(crate) fn mark_already_syncing(shared: &Shared) {
+    *shared.already_syncing.lock().unwrap() = Some(AlreadySyncing {
+        since: Instant::now(),
+        seen_running: false,
+    });
+}
+
+/// The config path override, for tests of the app against a scratch config. Debug builds only;
+/// a release build never reads the variable.
+pub fn config_override() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        override_from(std::env::var_os("VAIRE_MENUBAR_CONFIG"))
+    } else {
+        None
+    }
+}
+
+fn override_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The config file the app reads and writes: the debug override, else vaire's default.
+pub fn config_path() -> Option<PathBuf> {
+    config_override().or_else(vaire::config::default_config_path)
+}
+
+/// Records what a status report says about the schedule.
+pub(crate) fn apply_report(shared: &Shared, report: &vaire::status::StatusReport) {
+    *shared.mismatch.lock().unwrap() = schedule_mismatch(report.schedule.as_ref(), &shared.bundled);
+}
+
+/// Re-reads the installed schedule (after install, adopt, remove or an interval change) and
+/// refreshes the tray. Blocks while `vaire status` runs.
+pub(crate) fn recompute_mismatch(app: &AppHandle, shared: &Arc<Shared>) {
+    if let Ok(report) = shared.cli.status() {
+        apply_report(shared, &report);
+    }
+    refresh(app, shared);
+}
+
+/// The name of an error's variant, never its message (messages can carry content).
+fn error_kind(e: &dyn std::fmt::Debug) -> String {
+    let text = format!("{e:?}");
+    text.chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
 
 /// Tray icons at 44 px (black on transparent; macOS draws them as template images and
 /// scales them to the menu bar height). The 22 px files beside them are the 1x versions.
@@ -51,15 +107,40 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .invoke_handler(tauri::generate_handler![
+            commands::get_status,
+            commands::get_menu,
+            commands::run_checks,
+            commands::sync_now,
+            commands::open_window,
+            commands::read_config,
+            commands::save_config,
+            commands::sign_in,
+            commands::install_google_client,
+            commands::store_api_key,
+            commands::claude_ready,
+            commands::yogurt_installed,
+            commands::git_kind,
+            commands::install_schedule,
+            commands::remove_schedule,
+            commands::set_autostart,
+            commands::adopt_schedule,
+            commands::decline_schedule_prompt,
+            commands::open_notes,
+        ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let shared = Arc::new(shared_state());
-            if build_tray(app.app_handle(), &shared).is_err() {
+            app.manage(shared.clone());
+            if let Err(e) = build_tray(app.app_handle(), &shared) {
                 // No tray (e.g. GNOME without the AppIndicator extension): the status window
-                // is the app's face instead.
+                // is the app's face instead. It polls, so it stays current without a tray.
+                eprintln!("vaire-menubar: no tray icon ({})", error_kind(&e));
                 open_window(app.app_handle(), "status", "Vairë", "status");
             }
+            // The schedule check and the status-file watcher run with or without a tray.
+            start_background(app.app_handle(), &shared);
             Ok(())
         })
         // A tray-only app: closing every window must not quit it.
@@ -82,10 +163,11 @@ fn shared_state() -> Shared {
     let bundled = cli::sidecar_path(&exe, appimage.as_deref(), home.as_deref());
     let state_dir = vaire::sync::default_state_dir();
     Shared {
-        cli: Cli::new_with_state_dir(bundled.clone(), state_dir.clone()),
+        cli: Cli::new_with_state_dir(bundled.clone(), state_dir.clone())
+            .with_config(config_override()),
         state_dir,
         bundled,
-        already_syncing: Mutex::new(false),
+        already_syncing: Mutex::new(None),
         mismatch: Mutex::new(false),
     }
 }
@@ -97,10 +179,14 @@ fn current_model(shared: &Shared) -> MenuModel {
     let mismatch = *shared.mismatch.lock().unwrap();
     let model = menu_model(last.as_ref(), running, mismatch, now);
     let mut already = shared.already_syncing.lock().unwrap();
-    if running.is_none() {
-        *already = false;
+    let keep = match already.as_mut() {
+        Some(a) => keep_already_syncing(&mut a.seen_running, running.is_some(), a.since.elapsed()),
+        None => false,
+    };
+    if !keep {
+        *already = None;
     }
-    if *already {
+    if keep {
         with_already_syncing(model)
     } else {
         model
@@ -109,18 +195,60 @@ fn current_model(shared: &Shared) -> MenuModel {
 
 fn build_menu(app: &AppHandle, model: &MenuModel) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
-    menu.append(&MenuItem::with_id(app, "status", &model.status_line, false, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "status",
+        &model.status_line,
+        false,
+        None::<&str>,
+    )?)?;
     for (i, (text, _section)) in model.condition_lines.iter().enumerate() {
         // Clicking a condition opens Settings; the section id is looked up again on click.
-        menu.append(&MenuItem::with_id(app, format!("cond-{i}"), text, true, None::<&str>)?)?;
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("cond-{i}"),
+            text,
+            true,
+            None::<&str>,
+        )?)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItem::with_id(app, SYNC_ID, &model.sync_label, model.sync_enabled, None::<&str>)?)?;
-    menu.append(&MenuItem::with_id(app, NOTES_ID, "Open notes folder", true, None::<&str>)?)?;
-    menu.append(&MenuItem::with_id(app, SETTINGS_ID, "Settings…", true, None::<&str>)?)?;
-    menu.append(&MenuItem::with_id(app, CHECKS_ID, "Run checks…", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        SYNC_ID,
+        &model.sync_label,
+        model.sync_enabled,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        NOTES_ID,
+        "Open notes folder",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        SETTINGS_ID,
+        "Settings…",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        CHECKS_ID,
+        "Run checks…",
+        true,
+        None::<&str>,
+    )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItem::with_id(app, QUIT_ID, "Quit Vairë menu", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        QUIT_ID,
+        "Quit Vairë menu",
+        true,
+        None::<&str>,
+    )?)?;
     Ok(menu)
 }
 
@@ -129,7 +257,9 @@ fn refresh(app: &AppHandle, shared: &Arc<Shared>) {
     let model = current_model(shared);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let Some(tray) = handle.tray_by_id(TRAY_ID) else { return };
+        let Some(tray) = handle.tray_by_id(TRAY_ID) else {
+            return;
+        };
         if let Ok(menu) = build_menu(&handle, &model) {
             let _ = tray.set_menu(Some(menu));
         }
@@ -158,14 +288,15 @@ fn build_tray(app: &AppHandle, shared: &Arc<Shared>) -> tauri::Result<()> {
         .on_menu_event(move |app, event| on_menu_event(app, &click_shared, event.id().as_ref()))
         .build(app)?;
 
+    Ok(())
+}
+
+/// Starts the threads that keep the app current: the schedule check, and a watcher that
+/// refreshes when the status files change. Independent of the tray.
+fn start_background(app: &AppHandle, shared: &Arc<Shared>) {
     // The schedule check runs the program, so keep it off the main thread.
     let (app2, shared2) = (app.clone(), shared.clone());
-    std::thread::spawn(move || {
-        if let Ok(report) = shared2.cli.status() {
-            *shared2.mismatch.lock().unwrap() = schedule_mismatch(report.schedule.as_ref(), &shared2.bundled);
-            refresh(&app2, &shared2);
-        }
-    });
+    std::thread::spawn(move || recompute_mismatch(&app2, &shared2));
 
     // Rebuild when the status files change (a scheduled run, or Sync now).
     let (app3, shared3) = (app.clone(), shared.clone());
@@ -180,13 +311,14 @@ fn build_tray(app: &AppHandle, shared: &Arc<Shared>) -> tauri::Result<()> {
         loop {
             std::thread::sleep(POLL);
             let now = stamp(&shared3);
-            if now != seen {
+            // While "Already syncing" is showing, look again every cycle: it expires by time.
+            let waiting = shared3.already_syncing.lock().unwrap().is_some();
+            if now != seen || waiting {
                 seen = now;
                 refresh(&app3, &shared3);
             }
         }
     });
-    Ok(())
 }
 
 fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
@@ -197,7 +329,7 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
             std::thread::spawn(move || {
                 match shared.cli.sync_now() {
                     Ok(SyncStart::Started) => {}
-                    Ok(SyncStart::AlreadyRunning) => *shared.already_syncing.lock().unwrap() = true,
+                    Ok(SyncStart::AlreadyRunning) => mark_already_syncing(&shared),
                     Err(_) => eprintln!("vaire-menubar: could not start a sync"),
                 }
                 refresh(&app, &shared);
@@ -216,13 +348,20 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
         SETTINGS_ID => open_window(app, "settings", "Vairë Settings", "settings"),
         CHECKS_ID => open_window(app, "checks", "Vairë checks", "checks"),
         other if other.starts_with("cond-") => {
-            let section = other["cond-".len()..]
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| current_model(shared).condition_lines.get(i).map(|(_, s)| *s));
+            let section = other["cond-".len()..].parse::<usize>().ok().and_then(|i| {
+                current_model(shared)
+                    .condition_lines
+                    .get(i)
+                    .map(|(_, s)| *s)
+            });
             match section {
                 Some("checks") => open_window(app, "checks", "Vairë checks", "checks"),
-                Some(section) => open_window(app, "settings", "Vairë Settings", &format!("settings/{section}")),
+                Some(section) => open_window(
+                    app,
+                    "settings",
+                    "Vairë Settings",
+                    &format!("settings/{section}"),
+                ),
                 None => {}
             }
         }
@@ -230,14 +369,44 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
     }
 }
 
-/// Shows the window with this label, creating it on the UI route `#/<route>` if needed.
-/// Task 11 (status, settings) and Task 14 (checks) fill in the pages.
-fn open_window(app: &AppHandle, label: &str, title: &str, route: &str) {
+/// Shows the window with this label, creating it on the UI route `#/<route>` if needed. A
+/// window that is already open is sent to the route too (the page listens for `hashchange`).
+/// Only call with fixed labels and routes: the route is placed in a script.
+pub(crate) fn open_window(app: &AppHandle, label: &str, title: &str, route: &str) {
     if let Some(w) = app.get_webview_window(label) {
+        let _ = w.eval(format!("location.hash = '#/{route}'"));
         let _ = w.show();
         let _ = w.set_focus();
         return;
     }
     let url = WebviewUrl::App(format!("index.html#/{route}").into());
-    let _ = WebviewWindowBuilder::new(app, label, url).title(title).inner_size(480.0, 600.0).build();
+    let _ = WebviewWindowBuilder::new(app, label, url)
+        .title(title)
+        .inner_size(480.0, 600.0)
+        .build();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_needs_a_value() {
+        assert_eq!(override_from(None), None);
+        assert_eq!(override_from(Some("".into())), None);
+        assert_eq!(
+            override_from(Some("/tmp/c.toml".into())),
+            Some(PathBuf::from("/tmp/c.toml"))
+        );
+    }
+
+    #[test]
+    fn error_kind_drops_the_message() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum E {
+            Os(String),
+        }
+        assert_eq!(error_kind(&E::Os("secret title".into())), "Os");
+    }
 }

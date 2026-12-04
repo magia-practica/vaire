@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions for the app's own windows.",
-  "windows": ["*"],
+  "windows": ["setup", "settings", "checks", "status"],
   "permissions": ["core:default", "dialog:default", "opener:default", "autostart:default"]
 }

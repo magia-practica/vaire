@@ -2,17 +2,18 @@
 //! without a display. Only counts, times and condition texts appear; never titles or content.
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
+use serde::Serialize;
 use vaire::notify::Condition;
 use vaire::status::LastRun;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Icon {
     Normal,
     Syncing,
     Warning,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MenuModel {
     pub icon: Icon,
     pub status_line: String,
@@ -32,7 +33,13 @@ pub fn menu_model(
     now: DateTime<FixedOffset>,
 ) -> MenuModel {
     let mut condition_lines: Vec<(String, &'static str)> = last
-        .map(|l| l.conditions.iter().filter_map(|k| Condition::from_key(k)).map(|c| (c.menu_text().to_string(), section(c))).collect())
+        .map(|l| {
+            l.conditions
+                .iter()
+                .filter_map(|k| Condition::from_key(k))
+                .map(|c| (c.menu_text().to_string(), section(c)))
+                .collect()
+        })
         .unwrap_or_default();
     if schedule_mismatch {
         condition_lines.push((MISMATCH_TEXT.to_string(), "schedule"));
@@ -43,7 +50,11 @@ pub fn menu_model(
     } else {
         match last {
             None => "Not synced yet".to_string(),
-            Some(l) => format!("Last sync {} · {} updated", when(l.finished_at, now), l.written + l.moved),
+            Some(l) => format!(
+                "Last sync {} · {} updated",
+                when(l.finished_at, now),
+                l.written + l.moved
+            ),
         }
     };
     let icon = if syncing {
@@ -91,8 +102,34 @@ pub fn with_already_syncing(mut model: MenuModel) -> MenuModel {
     model
 }
 
+/// How long "Already syncing" is kept when running.json was never seen after Sync now found a
+/// run going (the marker may lag the lock): two poll cycles.
+pub const ALREADY_SYNCING_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether to keep showing "Already syncing". `seen_running` records that the marker has been
+/// seen since the flag was set. Once seen and then gone, the run ended: clear. If it was never
+/// seen, keep the flag for `ALREADY_SYNCING_GRACE` so a marker that is not written yet does not
+/// clear it at the first look.
+pub fn keep_already_syncing(
+    seen_running: &mut bool,
+    running: bool,
+    age: std::time::Duration,
+) -> bool {
+    if running {
+        *seen_running = true;
+        true
+    } else if *seen_running {
+        false
+    } else {
+        age < ALREADY_SYNCING_GRACE
+    }
+}
+
 /// True when the installed schedule runs a different program than this app's bundled one.
-pub fn schedule_mismatch(installed: Option<&vaire::schedule::InstalledSchedule>, bundled: &std::path::Path) -> bool {
+pub fn schedule_mismatch(
+    installed: Option<&vaire::schedule::InstalledSchedule>,
+    bundled: &std::path::Path,
+) -> bool {
     installed.is_some_and(|s| s.program != bundled)
 }
 
@@ -139,19 +176,39 @@ mod tests {
     fn last_sync_line_formats() {
         let now = at(NOW);
         // Today, finished in another offset: shown in now's offset (18:03Z = 10:03 -08:00).
-        let m = menu_model(Some(&run("2026-12-04T18:03:00+00:00", 30, 4, &[])), None, false, now);
+        let m = menu_model(
+            Some(&run("2026-12-04T18:03:00+00:00", 30, 4, &[])),
+            None,
+            false,
+            now,
+        );
         assert_eq!(m.status_line, "Last sync 10:03 · 34 updated");
         // This week.
-        let m = menu_model(Some(&run("2026-12-01T10:03:00-08:00", 1, 0, &[])), None, false, now);
+        let m = menu_model(
+            Some(&run("2026-12-01T10:03:00-08:00", 1, 0, &[])),
+            None,
+            false,
+            now,
+        );
         assert_eq!(m.status_line, "Last sync Tue 10:03 · 1 updated");
         // Older.
-        let m = menu_model(Some(&run("2026-11-03T10:03:00-08:00", 0, 0, &[])), None, false, now);
+        let m = menu_model(
+            Some(&run("2026-11-03T10:03:00-08:00", 0, 0, &[])),
+            None,
+            false,
+            now,
+        );
         assert_eq!(m.status_line, "Last sync 3 Nov · 0 updated");
     }
 
     #[test]
     fn running_disables_sync() {
-        let m = menu_model(Some(&run("2026-12-04T09:00:00-08:00", 1, 0, &[])), Some(at(NOW)), false, at(NOW));
+        let m = menu_model(
+            Some(&run("2026-12-04T09:00:00-08:00", 1, 0, &[])),
+            Some(at(NOW)),
+            false,
+            at(NOW),
+        );
         assert_eq!(m.status_line, "Syncing…");
         assert_eq!(m.sync_label, "Syncing…");
         assert!(!m.sync_enabled);
@@ -160,10 +217,25 @@ mod tests {
 
     #[test]
     fn conditions_map_to_sections() {
-        let keys = ["granola_auth", "google_auth", "extraction_key", "git_pull", "sync_failed", "bogus"];
-        let m = menu_model(Some(&run("2026-12-04T09:00:00-08:00", 0, 0, &keys)), None, false, at(NOW));
+        let keys = [
+            "granola_auth",
+            "google_auth",
+            "extraction_key",
+            "git_pull",
+            "sync_failed",
+            "bogus",
+        ];
+        let m = menu_model(
+            Some(&run("2026-12-04T09:00:00-08:00", 0, 0, &keys)),
+            None,
+            false,
+            at(NOW),
+        );
         let sections: Vec<&str> = m.condition_lines.iter().map(|(_, s)| *s).collect();
-        assert_eq!(sections, ["sources", "google", "actions", "notes", "checks"]);
+        assert_eq!(
+            sections,
+            ["sources", "google", "actions", "notes", "checks"]
+        );
         assert_eq!(m.condition_lines[0].0, Condition::GranolaAuth.menu_text());
         assert_eq!(m.icon, Icon::Warning);
     }
@@ -171,7 +243,10 @@ mod tests {
     #[test]
     fn mismatch_adds_warning_and_icon() {
         let m = menu_model(None, None, true, at(NOW));
-        assert_eq!(m.condition_lines, vec![(MISMATCH_TEXT.to_string(), "schedule")]);
+        assert_eq!(
+            m.condition_lines,
+            vec![(MISMATCH_TEXT.to_string(), "schedule")]
+        );
         assert_eq!(m.icon, Icon::Warning);
     }
 
@@ -181,7 +256,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let now = chrono::Local::now().fixed_offset();
         let _guard = vaire::status::mark_running(dir.path(), now).unwrap();
-        let cli = Cli::new_with_state_dir(std::path::PathBuf::from("/nonexistent/vaire"), dir.path().to_path_buf());
+        let cli = Cli::new_with_state_dir(
+            std::path::PathBuf::from("/nonexistent/vaire"),
+            dir.path().to_path_buf(),
+        );
         assert_eq!(cli.sync_now().unwrap(), SyncStart::AlreadyRunning);
         let running = vaire::status::running_since(dir.path(), now);
         let m = with_already_syncing(menu_model(None, running, false, now));
@@ -190,11 +268,57 @@ mod tests {
     }
 
     #[test]
+    fn already_syncing_survives_a_marker_that_is_not_there_yet() {
+        use std::time::Duration;
+        let mut seen = false;
+        // Marker not written yet: kept through the grace period, then dropped.
+        assert!(keep_already_syncing(
+            &mut seen,
+            false,
+            Duration::from_secs(1)
+        ));
+        assert!(!seen);
+        assert!(!keep_already_syncing(
+            &mut seen,
+            false,
+            ALREADY_SYNCING_GRACE
+        ));
+        // Marker seen, then gone: the run ended, so clear at once even inside the grace period.
+        let mut seen = false;
+        assert!(keep_already_syncing(
+            &mut seen,
+            true,
+            Duration::from_secs(1)
+        ));
+        assert!(seen);
+        assert!(!keep_already_syncing(
+            &mut seen,
+            false,
+            Duration::from_secs(2)
+        ));
+        // Still running: kept however long it takes.
+        assert!(keep_already_syncing(
+            &mut seen,
+            true,
+            Duration::from_secs(3600)
+        ));
+    }
+
+    #[test]
     fn mismatch_compares_programs() {
         use vaire::schedule::InstalledSchedule;
-        let s = InstalledSchedule { program: "/a/vaire".into(), interval_minutes: Some(60) };
-        assert!(!schedule_mismatch(Some(&s), std::path::Path::new("/a/vaire")));
-        assert!(schedule_mismatch(Some(&s), std::path::Path::new("/b/vaire")));
+        let s = InstalledSchedule {
+            program: "/a/vaire".into(),
+            interval_minutes: Some(60),
+        };
+        assert!(!schedule_mismatch(
+            Some(&s),
+            std::path::Path::new("/a/vaire")
+        ));
+        assert!(schedule_mismatch(
+            Some(&s),
+            std::path::Path::new("/b/vaire")
+        ));
         assert!(!schedule_mismatch(None, std::path::Path::new("/b/vaire")));
     }
 }

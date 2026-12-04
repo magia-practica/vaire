@@ -1,0 +1,493 @@
+//! The Tauri commands the windows call. Every command is `async`, runs its blocking work off
+//! the UI thread, and reports errors as one line of text. Nothing here logs titles, content or
+//! the API key.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use tauri_plugin_autostart::ManagerExt;
+use vaire::doctor::Check;
+use vaire::status::StatusReport;
+
+use crate::cli::{self, CliOutput, SyncStart};
+use crate::config_edit::{self, ConfigFields};
+use crate::menu::MenuModel;
+use crate::{apply_report, config_path, current_model, prefs, recompute_mismatch, refresh, Shared};
+
+type Sh<'a> = State<'a, Arc<Shared>>;
+
+/// The check line as the windows get it: `{level, name, detail}`, as `vaire doctor --json`.
+pub type CheckLine = Check;
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncNow {
+    Started,
+    AlreadyRunning,
+}
+
+fn one_line(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Runs `f` on the blocking pool; errors become one line of text.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|_| "the task stopped unexpectedly".to_string())?
+        .map_err(|e| one_line(&e))
+}
+
+#[tauri::command]
+pub async fn get_status(app: AppHandle, shared: Sh<'_>) -> Result<StatusReport, String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let report = shared.cli.status()?;
+        apply_report(&shared, &report);
+        refresh(&app, &shared);
+        Ok(report)
+    })
+    .await
+}
+
+/// The tray's lines as data, for the Status window.
+#[tauri::command]
+pub async fn get_menu(shared: Sh<'_>) -> Result<MenuModel, String> {
+    let shared = shared.inner().clone();
+    blocking(move || Ok(current_model(&shared))).await
+}
+
+#[tauri::command]
+pub async fn run_checks(shared: Sh<'_>) -> Result<Vec<CheckLine>, String> {
+    let shared = shared.inner().clone();
+    blocking(move || shared.cli.doctor()).await
+}
+
+#[tauri::command]
+pub async fn sync_now(app: AppHandle, shared: Sh<'_>) -> Result<SyncNow, String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let r = match shared.cli.sync_now()? {
+            SyncStart::Started => SyncNow::Started,
+            SyncStart::AlreadyRunning => {
+                crate::mark_already_syncing(&shared);
+                SyncNow::AlreadyRunning
+            }
+        };
+        refresh(&app, &shared);
+        Ok(r)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_window(
+    app: AppHandle,
+    label: String,
+    section: Option<String>,
+) -> Result<(), String> {
+    let (title, route) = match label.as_str() {
+        "setup" => ("Set up Vairë", "setup".to_string()),
+        "settings" => (
+            "Vairë Settings",
+            section.map_or("settings".to_string(), |s| format!("settings/{s}")),
+        ),
+        "checks" => ("Vairë checks", "checks".to_string()),
+        "status" => ("Vairë", "status".to_string()),
+        _ => return Err("unknown window".to_string()),
+    };
+    // Window creation must happen on the main thread.
+    let handle = app.clone();
+    app.run_on_main_thread(move || crate::open_window(&handle, &label, title, &route))
+        .map_err(|_| "cannot open the window".to_string())
+}
+
+#[tauri::command]
+pub async fn read_config() -> Result<Option<ConfigFields>, String> {
+    blocking(|| read_fields(&config_path().ok_or_else(|| anyhow!("no config location"))?)).await
+}
+
+fn read_fields(path: &Path) -> Result<Option<ConfigFields>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let cfg = vaire::config::load_config(path).map_err(|e| anyhow!("{e}"))?;
+    Ok(Some(config_edit::fields_from(&cfg)))
+}
+
+/// Writes `fields` into the config at `path` (creating it from the template when missing).
+/// Returns whether the schedule interval changed from what the file said before.
+pub fn save_fields(path: &Path, fields: &ConfigFields) -> Result<bool> {
+    let old = vaire::config::load_config(path)
+        .ok()
+        .map(|c| c.schedule.interval_minutes);
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => config_edit::apply_fields(&text, fields)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config_edit::new_config(fields)?,
+        Err(_) => return Err(anyhow!("cannot read config.toml")),
+    };
+    config_edit::save_validated(path, &text)?;
+    Ok(matches!((old, fields.interval_minutes), (Some(o), Some(n)) if o != n))
+}
+
+#[tauri::command]
+pub async fn save_config(
+    app: AppHandle,
+    shared: Sh<'_>,
+    fields: ConfigFields,
+) -> Result<(), String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let path = config_path().ok_or_else(|| anyhow!("no config location"))?;
+        let interval_changed = save_fields(&path, &fields)?;
+        if interval_changed {
+            let out = shared.cli.run_with_config(&["install-schedule"], None)?;
+            recompute_mismatch(&app, &shared);
+            if !out.ok {
+                return Err(anyhow!(
+                    "Saved, but the schedule was not updated: {}",
+                    failure(&out)
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn failure(out: &CliOutput) -> String {
+    if out.stderr_line.is_empty() {
+        "the program failed".to_string()
+    } else {
+        out.stderr_line.clone()
+    }
+}
+
+#[tauri::command]
+pub async fn sign_in(shared: Sh<'_>, service: String) -> Result<CliOutput, String> {
+    let shared = shared.inner().clone();
+    blocking(move || match service.as_str() {
+        "granola" => shared.cli.run(&["auth", "granola"], None),
+        "google" => shared.cli.run_with_config(&["auth", "google"], None),
+        "calendar" => shared.cli.run(&["auth", "calendar"], None),
+        _ => Err(anyhow!("unknown service")),
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn install_google_client(shared: Sh<'_>, path: PathBuf) -> Result<CliOutput, String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let path = path.to_string_lossy().into_owned();
+        shared
+            .cli
+            .run_with_config(&["auth", "google", "--client-file", &path], None)
+    })
+    .await
+}
+
+/// Hands the key to `vaire auth anthropic` on stdin and drops it. It is never logged, and the
+/// output that comes back has the key scrubbed from it.
+#[tauri::command]
+pub async fn store_api_key(shared: Sh<'_>, key: String) -> Result<CliOutput, String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let out = shared.cli.run(&["auth", "anthropic"], Some(&key));
+        let out = out.map(|o| scrub(o, &key));
+        drop(key);
+        out
+    })
+    .await
+}
+
+/// Removes `secret` from the text of `out`.
+fn scrub(mut out: CliOutput, secret: &str) -> CliOutput {
+    let secret = secret.trim();
+    if !secret.is_empty() {
+        out.stdout = out.stdout.replace(secret, "[removed]");
+        out.stderr_line = out.stderr_line.replace(secret, "[removed]");
+    }
+    out
+}
+
+/// Where `claude` is looked for: the person's PATH, then the folders a scheduled run searches
+/// (a Dock-launched app has only a minimal PATH, so the same list as the schedule is used).
+pub fn claude_search_path(home: Option<&Path>, path_var: Option<OsString>) -> OsString {
+    let mut dirs: Vec<PathBuf> = path_var
+        .as_deref()
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    if !cfg!(windows) {
+        if let Some(home) = home {
+            dirs.extend(std::env::split_paths(&vaire::schedule::launchd_path_env(
+                home,
+            )));
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// True when `claude --version` runs (and exits 0) with `path` as its search path.
+pub fn claude_ready_on(path: &std::ffi::OsStr) -> bool {
+    match vaire::schedule::resolve_runner("claude", Some(path), &|p| p.is_file()) {
+        Some(program) => cli::probe(
+            &program,
+            &["--version"],
+            Some(path),
+            Duration::from_secs(10),
+        ),
+        None => false,
+    }
+}
+
+#[tauri::command]
+pub async fn claude_ready() -> Result<bool, String> {
+    blocking(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Ok(claude_ready_on(&claude_search_path(
+            home.as_deref(),
+            std::env::var_os("PATH"),
+        )))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn yogurt_installed() -> Result<bool, String> {
+    blocking(|| {
+        if let Some(cfg) = config_path().and_then(|p| vaire::config::load_config(&p).ok()) {
+            return Ok(vaire::sync::yogurt_program(&cfg).is_some());
+        }
+        // No config yet: the default location, then PATH.
+        let default = vaire::sources::yogurt::default_mcp_path().is_some_and(|p| p.is_file());
+        let exe = if cfg!(windows) {
+            "yogurt-mcp.exe"
+        } else {
+            "yogurt-mcp"
+        };
+        let on_path = std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()));
+        Ok(default || on_path)
+    })
+    .await
+}
+
+/// `remote` (a repository with a remote), `local` (a repository without) or `none`.
+pub fn git_kind_of(path: &Path) -> &'static str {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        cli::no_window(&mut cmd)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
+        return "none";
+    };
+    // A folder inside some other repository is not itself a repository.
+    let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    match (top.canonicalize(), path.canonicalize()) {
+        (Ok(a), Ok(b)) if a == b => {}
+        _ => return "none",
+    }
+    match git(&["remote"]) {
+        Some(o) if !o.stdout.iter().all(u8::is_ascii_whitespace) => "remote",
+        _ => "local",
+    }
+}
+
+#[tauri::command]
+pub async fn git_kind(path: PathBuf) -> Result<String, String> {
+    blocking(move || Ok(git_kind_of(&path).to_string())).await
+}
+
+async fn install(app: AppHandle, shared: Arc<Shared>) -> Result<CliOutput, String> {
+    blocking(move || {
+        let out = shared.cli.run_with_config(&["install-schedule"], None)?;
+        recompute_mismatch(&app, &shared);
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn install_schedule(app: AppHandle, shared: Sh<'_>) -> Result<CliOutput, String> {
+    install(app, shared.inner().clone()).await
+}
+
+/// Switches the schedule to this app's bundled program (the same command: it writes the job
+/// with the program that runs it).
+#[tauri::command]
+pub async fn adopt_schedule(app: AppHandle, shared: Sh<'_>) -> Result<CliOutput, String> {
+    install(app, shared.inner().clone()).await
+}
+
+#[tauri::command]
+pub async fn remove_schedule(app: AppHandle, shared: Sh<'_>) -> Result<CliOutput, String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let out = shared
+            .cli
+            .run_with_config(&["install-schedule", "--uninstall"], None)?;
+        // Autostart is this app's own login item; it goes with the schedule.
+        let _ = app.autolaunch().disable();
+        recompute_mismatch(&app, &shared);
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    blocking(move || {
+        let launch = app.autolaunch();
+        let r = if on {
+            launch.enable()
+        } else {
+            launch.disable()
+        };
+        r.map_err(|_| anyhow!("cannot change the login item"))
+    })
+    .await
+}
+
+/// Remembers that the person chose to keep the schedule's current program.
+#[tauri::command]
+pub async fn decline_schedule_prompt(shared: Sh<'_>) -> Result<(), String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let report = shared.cli.status()?;
+        match report.schedule {
+            Some(s) => prefs::decline_schedule_prompt(&shared.state_dir, &s.program),
+            None => Ok(()),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_notes(app: AppHandle, shared: Sh<'_>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let shared = shared.inner().clone();
+    blocking(move || {
+        let path = shared
+            .cli
+            .status()?
+            .notes_path
+            .ok_or_else(|| anyhow!("no notes folder is set"))?;
+        app.opener()
+            .open_path(path.to_string_lossy(), None::<&str>)
+            .map_err(|_| anyhow!("cannot open the notes folder"))
+    })
+    .await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn script(dir: &Path, name: &str, body: &str) {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn fields(interval: Option<u32>) -> ConfigFields {
+        ConfigFields {
+            owner_name: Some("Sonia Marmeladova".into()),
+            owner_emails: Some(vec!["sonia.marmeladova@example.com".into()]),
+            notes_repo_path: Some(PathBuf::from("/tmp/notes")),
+            interval_minutes: interval,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_fields_reports_interval_changes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("vaire/config.toml");
+        // First write creates the file; nothing to compare against.
+        assert!(!save_fields(&p, &fields(Some(60))).unwrap());
+        assert!(!save_fields(&p, &fields(Some(60))).unwrap());
+        assert!(!save_fields(&p, &fields(None)).unwrap());
+        assert!(save_fields(&p, &fields(Some(30))).unwrap());
+        assert_eq!(read_fields(&p).unwrap().unwrap().interval_minutes, Some(30));
+        // A bad interval is rejected and the file keeps its value.
+        assert!(save_fields(&p, &fields(Some(7))).is_err());
+        assert_eq!(read_fields(&p).unwrap().unwrap().interval_minutes, Some(30));
+        assert_eq!(read_fields(&dir.path().join("missing.toml")).unwrap(), None);
+    }
+
+    #[test]
+    fn claude_is_found_beyond_the_minimal_gui_path() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        script(&bin, "claude", "exit 0");
+        // The GUI's PATH knows nothing of ~/.local/bin; the schedule's list does.
+        let path = claude_search_path(Some(home.path()), Some("/usr/bin:/bin".into()));
+        assert!(claude_ready_on(&path));
+        script(&bin, "claude", "exit 3");
+        assert!(!claude_ready_on(&path));
+        std::fs::remove_file(bin.join("claude")).unwrap();
+        assert!(!claude_ready_on(&path));
+    }
+
+    #[test]
+    fn scrub_removes_the_key_from_output() {
+        let out = CliOutput {
+            ok: false,
+            stdout: "bad key sk-ant-example".into(),
+            stderr_line: "sk-ant-example rejected".into(),
+        };
+        let s = scrub(out, "sk-ant-example\n");
+        assert_eq!(s.stdout, "bad key [removed]");
+        assert_eq!(s.stderr_line, "[removed] rejected");
+    }
+
+    #[test]
+    fn git_kind_tells_remote_local_and_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("notes ë");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(git_kind_of(&root), "none");
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success())
+        };
+        git(&["init", "-q"]);
+        assert_eq!(git_kind_of(&root), "local");
+        git(&["remote", "add", "origin", "https://example.com/notes.git"]);
+        assert_eq!(git_kind_of(&root), "remote");
+        // A subfolder of that repository is not a repository of its own.
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(git_kind_of(&sub), "none");
+        assert_eq!(git_kind_of(&dir.path().join("absent")), "none");
+    }
+}

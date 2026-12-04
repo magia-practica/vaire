@@ -49,9 +49,13 @@ fn expand_home(s: &str) -> Option<String> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)?;
-    let rest = s
-        .strip_prefix("~/")
-        .or_else(|| if cfg!(windows) { s.strip_prefix("~\\") } else { None });
+    let rest = s.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            s.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
     let p = match (s, rest) {
         ("~", _) => home,
         (_, Some(r)) => home.join(r),
@@ -62,10 +66,19 @@ fn expand_home(s: &str) -> Option<String> {
 
 /// Sets `table[key]` to `new` unless the file already says the same thing. A key that is absent
 /// is also left absent when `new` is the default `load_config` would use anyway.
-fn set_value_as(table: &mut Table, key: &str, mut new: Value, is_path: bool, default: Option<Value>) {
+fn set_value_as(
+    table: &mut Table,
+    key: &str,
+    mut new: Value,
+    is_path: bool,
+    default: Option<Value>,
+) {
     match table.get_mut(key) {
         Some(item) if item.is_value() => {
-            if item.as_value().is_some_and(|old| same_value(old, &new, is_path)) {
+            if item
+                .as_value()
+                .is_some_and(|old| same_value(old, &new, is_path))
+            {
                 return;
             }
             // Replace in place: re-inserting would drop the comment lines above the key.
@@ -116,16 +129,34 @@ pub fn apply_fields(text: &str, f: &ConfigFields) -> Result<String> {
         set_value(root, "owner_emails", v.iter().map(String::as_str).collect());
     }
     if let Some(v) = &f.owner_display_name {
-        set_value_as(root, "owner_display_name", v.as_str().into(), false, Some("".into()));
+        set_value_as(
+            root,
+            "owner_display_name",
+            v.as_str().into(),
+            false,
+            Some("".into()),
+        );
     }
     if let Some(v) = &f.notes_repo_path {
         set_value_as(root, "notes_repo_path", path_str(v)?.into(), true, None);
     }
     if let Some(v) = &f.timezone {
-        set_value_as(root, "timezone", v.as_str().into(), false, Some("America/Los_Angeles".into()));
+        set_value_as(
+            root,
+            "timezone",
+            v.as_str().into(),
+            false,
+            Some("America/Los_Angeles".into()),
+        );
     }
     if let Some(v) = &f.calendar_provider {
-        set_value_as(table_mut(root, "calendar")?, "provider", v.as_str().into(), false, Some("google".into()));
+        set_value_as(
+            table_mut(root, "calendar")?,
+            "provider",
+            v.as_str().into(),
+            false,
+            Some("google".into()),
+        );
     }
     let sources = [
         ("granola", f.granola),
@@ -136,17 +167,41 @@ pub fn apply_fields(text: &str, f: &ConfigFields) -> Result<String> {
     for (name, enabled) in sources {
         if let Some(on) = enabled {
             let all = table_mut(root, "sources")?;
-            set_value_as(table_mut(all, name)?, "enabled", on.into(), false, Some(true.into()));
+            set_value_as(
+                table_mut(all, name)?,
+                "enabled",
+                on.into(),
+                false,
+                Some(true.into()),
+            );
         }
     }
     if let Some(v) = &f.extraction_mode {
-        set_value_as(table_mut(root, "extraction")?, "mode", v.as_str().into(), false, Some("claude".into()));
+        set_value_as(
+            table_mut(root, "extraction")?,
+            "mode",
+            v.as_str().into(),
+            false,
+            Some("claude".into()),
+        );
     }
     if let Some(v) = &f.google_client_file {
-        set_value_as(table_mut(root, "google")?, "client_file", path_str(v)?.into(), true, None);
+        set_value_as(
+            table_mut(root, "google")?,
+            "client_file",
+            path_str(v)?.into(),
+            true,
+            None,
+        );
     }
     if let Some(v) = f.interval_minutes {
-        set_value_as(table_mut(root, "schedule")?, "interval_minutes", i64::from(v).into(), false, Some(60i64.into()));
+        set_value_as(
+            table_mut(root, "schedule")?,
+            "interval_minutes",
+            i64::from(v).into(),
+            false,
+            Some(60i64.into()),
+        );
     }
     Ok(doc.to_string())
 }
@@ -248,9 +303,15 @@ provider = "google"
 
     #[test]
     fn apply_keeps_comments_and_unknown_keys() {
-        let f = ConfigFields { interval_minutes: Some(30), ..Default::default() };
+        let f = ConfigFields {
+            interval_minutes: Some(30),
+            ..Default::default()
+        };
         let out = apply_fields(HAND_EDITED, &f).unwrap();
-        assert_eq!(out, HAND_EDITED.replace("interval_minutes = 120", "interval_minutes = 30"));
+        assert_eq!(
+            out,
+            HAND_EDITED.replace("interval_minutes = 120", "interval_minutes = 30")
+        );
     }
 
     #[test]
@@ -262,7 +323,10 @@ provider = "google"
         let mut f = fields_from(&vaire::config::load_config(&p).unwrap());
         f.interval_minutes = Some(30);
         let out = apply_fields(input, &f).unwrap();
-        assert_eq!(out, input.replace("interval_minutes = 120", "interval_minutes = 30"));
+        assert_eq!(
+            out,
+            input.replace("interval_minutes = 120", "interval_minutes = 30")
+        );
     }
 
     #[test]
@@ -277,8 +341,14 @@ provider = "google"
         assert!(!out.contains("[sources]\n"), "{out}");
         let doc: toml_edit::DocumentMut = out.parse().unwrap();
         assert_eq!(doc["extraction"]["mode"].as_str(), Some("off"));
-        assert_eq!(doc["sources"]["claude_meetings"]["enabled"].as_bool(), Some(false));
-        assert_eq!(doc["google"]["client_file"].as_str(), Some("/tmp/client.json"));
+        assert_eq!(
+            doc["sources"]["claude_meetings"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            doc["google"]["client_file"].as_str(),
+            Some("/tmp/client.json")
+        );
     }
 
     #[test]
@@ -294,7 +364,10 @@ provider = "google"
 
     #[test]
     fn new_config_uses_given_timezone() {
-        let f = ConfigFields { timezone: Some("Europe/Lisbon".into()), ..minimal_fields("/tmp/n") };
+        let f = ConfigFields {
+            timezone: Some("Europe/Lisbon".into()),
+            ..minimal_fields("/tmp/n")
+        };
         let text = new_config(&f).unwrap();
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
@@ -323,7 +396,14 @@ provider = "google"
         let p = d.path().join("config.toml");
         let good = apply_fields(HAND_EDITED, &ConfigFields::default()).unwrap();
         std::fs::write(&p, &good).unwrap();
-        let bad = apply_fields(HAND_EDITED, &ConfigFields { interval_minutes: Some(45), ..Default::default() }).unwrap();
+        let bad = apply_fields(
+            HAND_EDITED,
+            &ConfigFields {
+                interval_minutes: Some(45),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let err = save_validated(&p, &bad).unwrap_err();
         assert!(err.to_string().contains("interval_minutes"), "{err}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), good);
@@ -335,7 +415,14 @@ provider = "google"
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
         std::fs::write(&p, HAND_EDITED).unwrap();
-        let ok = apply_fields(HAND_EDITED, &ConfigFields { interval_minutes: Some(15), ..Default::default() }).unwrap();
+        let ok = apply_fields(
+            HAND_EDITED,
+            &ConfigFields {
+                interval_minutes: Some(15),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         save_validated(&p, &ok).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), ok);
         assert!(!p.with_extension("toml.new").exists());
