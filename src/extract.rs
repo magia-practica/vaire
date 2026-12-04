@@ -419,15 +419,17 @@ mod tests {
         assert_eq!(x.decisions[0].text, "c d");
     }
 
+    // These tests run the script through /bin/sh rather than executing it
+    // directly. Executing a file just written can fail with ETXTBSY on Linux
+    // when another test thread forks while the write handle is still open.
     #[cfg(unix)]
     #[test]
     fn timeout_kills_child() {
         let d = tempfile::tempdir().unwrap();
         let script = d.path().join("slow");
         std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let started = Instant::now();
-        let r = run_child(script.to_str().unwrap(), &[], "x", Duration::from_millis(300));
+        let r = run_child("/bin/sh", &[script.to_str().unwrap().to_string()], "x", Duration::from_millis(300));
         assert!(matches!(r, Err(ExtractError::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -443,8 +445,7 @@ mod tests {
             format!("#!/bin/sh\nsleep 30 &\necho $! > {}\nwait\n", pidfile.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let r = run_child(script.to_str().unwrap(), &[], "x", Duration::from_millis(500));
+        let r = run_child("/bin/sh", &[script.to_str().unwrap().to_string()], "x", Duration::from_millis(500));
         assert!(matches!(r, Err(ExtractError::Timeout)));
         let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
         let mut gone = false;

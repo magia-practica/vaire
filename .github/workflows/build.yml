@@ -55,17 +55,35 @@ jobs:
           cargo_bin="${CARGO_HOME:-$USERPROFILE\\.cargo}\\bin"   # Windows-style path for GITHUB_PATH
           echo "$cargo_bin" >> "$GITHUB_PATH"
 
+      # Both Linux targets run at once on the same machine (two runners, one
+      # ~/.rustup), so rustup runs under a per-machine lock. A toolchain left
+      # half-installed by an earlier collision is removed and installed again.
       - name: Install the toolchain and target
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup target add "$TARGET"
+          set -euo pipefail
+          setup_toolchain() {
+            rustup toolchain install stable --profile minimal --no-self-update
+            if ! rustup run stable cargo --version >/dev/null 2>&1; then
+              echo "::warning::the stable toolchain is incomplete; reinstalling it"
+              rustup toolchain uninstall stable
+              rustup toolchain install stable --profile minimal --no-self-update
+            fi
+            rustup target add --toolchain stable "$TARGET"
+          }
+          if command -v flock >/dev/null; then
+            lock="${RUSTUP_HOME:-$HOME/.rustup}/.ci-install.lock"
+            mkdir -p "$(dirname "$lock")"
+            exec 9>"$lock"
+            flock -w 900 9
+          fi
+          setup_toolchain
 
       - name: Install the aarch64 Linux cross toolchain and QEMU
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           if ! command -v aarch64-linux-gnu-gcc >/dev/null || ! command -v qemu-aarch64 >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+            sudo apt-get -o DPkg::Lock::Timeout=600 update
+            sudo apt-get -o DPkg::Lock::Timeout=600 install -y gcc-aarch64-linux-gnu qemu-user
           fi
           {
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"

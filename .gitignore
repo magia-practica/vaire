@@ -1,3 +1,10 @@
 target/
 __pycache__/
 *.pyc
+
+# Signing material must never be committed (the repo is public).
+*.p12
+*.cer
+*.certSigningRequest
+*.mobileprovision
+*.keychain-db
