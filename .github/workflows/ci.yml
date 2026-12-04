@@ -120,3 +120,84 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  # The menu-bar app (app/, Tauri): the UI's type check and build, then the
+  # app crate's tests. The root crate's tests are the `test` job above.
+  app:
+    name: app (${{ matrix.os.name }})
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && matrix.os.hosted || matrix.os.self) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: ubuntu, hosted: '"ubuntu-latest"', self: '"ubuntu-latest"' }
+          - { name: macos, hosted: '"macos-latest"', self: '["self-hosted","macOS","ARM64"]' }
+          - { name: windows, hosted: '"windows-latest"', self: '["self-hosted","Windows","X64"]' }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Put Cargo on PATH (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo_bin="${CARGO_HOME:-$USERPROFILE\\.cargo}\\bin"   # Windows-style path for GITHUB_PATH
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+
+      # Tauri's Linux build needs WebKitGTK and the tray library.
+      - name: Install the Linux GUI libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=600 update
+          sudo apt-get -o DPkg::Lock::Timeout=600 install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Self-hosted only; see the test job. A separate directory from its,
+      # since the two jobs build different packages.
+      - name: Keep build output between runs (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          dir="$RUNNER_WORKSPACE/ci-target-app"
+          sh_dir="$dir"
+          if [ "$RUNNER_OS" = Windows ]; then
+            sh_dir="$(cygpath -u "$dir")"
+            dir="$(cygpath -w "$dir")"
+          fi
+          if [ -d "$sh_dir" ]; then
+            kb="$(du -sk "$sh_dir" | cut -f1)"
+            echo "build output: $((kb / 1024)) MiB in $dir"
+            if [ "$kb" -gt $((10 * 1024 * 1024)) ]; then
+              echo "over 10 GiB; starting from scratch"
+              rm -rf "$sh_dir"
+            fi
+          fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - name: Install the UI dependencies
+        run: npm ci --prefix app/ui
+
+      - name: Check the UI
+        run: npm --prefix app/ui run check
+
+      # The app crate embeds app/ui/dist, so the UI is built before its tests.
+      - name: Build the UI
+        run: npm --prefix app/ui run build
+
+      - name: Test
+        run: cargo test -p vaire-menubar --locked
