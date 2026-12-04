@@ -161,6 +161,16 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      # The source above is the release tag, which can be older than this
+      # workflow. Files the workflow itself needs come from its own commit.
+      - name: Check out the workflow's own files
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-files
+          sparse-checkout: macos/DeveloperIDG2CA.cer
+          sparse-checkout-cone-mode: false
+
       # Use rustup's own cargo and rustc, even if a Homebrew Rust is earlier on
       # PATH, so the x86_64 target rustup adds is the one the build sees.
       - name: Install the toolchain and targets
@@ -200,8 +210,9 @@ jobs:
           # Apple's Developer ID intermediate (G2). Without it in a searched
           # keychain the identity is not valid and codesign cannot build the
           # chain. Xcode installs it; a runner without Xcode does not have it.
-          echo "$G2_SHA256  macos/DeveloperIDG2CA.cer" | shasum -a 256 -c -
-          security import macos/DeveloperIDG2CA.cer -k "$kc"
+          g2=.ci-files/macos/DeveloperIDG2CA.cer
+          echo "$G2_SHA256  $g2" | shasum -a 256 -c -
+          security import "$g2" -k "$kc"
           rm -f "$p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
           # shellcheck disable=SC2046 # one keychain path per line
