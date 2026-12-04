@@ -115,6 +115,8 @@ pub fn run() {
             commands::open_window,
             commands::read_config,
             commands::save_config,
+            commands::account_full_name,
+            commands::write_new_config,
             commands::sign_in,
             commands::install_google_client,
             commands::store_api_key,
@@ -139,6 +141,14 @@ pub fn run() {
                 eprintln!("vaire-menubar: no tray icon ({})", error_kind(&e));
                 let _ = open_window(app.app_handle(), "status", "Vairë", "status");
             }
+            // AppImage: refresh the program copy at every launch.
+            if let Err(e) = ensure_appimage_program(&shared.bundled) {
+                eprintln!("vaire-menubar: cannot copy the program ({})", error_kind(&e));
+            }
+            // First run: no config file yet, so setup is the first thing the person sees.
+            if config_path().is_some_and(|p| !p.exists()) {
+                let _ = open_window(app.app_handle(), "setup", "Set up Vairë", "setup");
+            }
             // The schedule check and the status-file watcher run with or without a tray.
             start_background(app.app_handle(), &shared);
             Ok(())
@@ -154,6 +164,21 @@ pub fn run() {
                 api.prevent_exit();
             }
         });
+}
+
+/// In an AppImage, puts a copy of the bundled `vaire` where the schedule can run it (the
+/// mount is temporary). Does nothing elsewhere. `bundled` is where the copy belongs.
+pub(crate) fn ensure_appimage_program(bundled: &std::path::Path) -> anyhow::Result<()> {
+    if std::env::var_os("APPIMAGE").is_none_or(|a| a.is_empty()) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let source = exe
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(bundled.file_name().unwrap_or_default());
+    cli::ensure_appimage_copy(&source, bundled)?;
+    Ok(())
 }
 
 fn shared_state() -> Shared {

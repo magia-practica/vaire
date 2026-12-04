@@ -1,6 +1,7 @@
 <script lang="ts">
   import Checks from "./windows/Checks.svelte";
   import Status from "./windows/Status.svelte";
+  import Setup from "./windows/Setup.svelte";
   import "./lib/theme.css";
 
   // The route is the hash: `#/status`, `#/settings/sources`. The tray changes it on a window
@@ -12,13 +13,15 @@
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   });
-  // Settings and setup are filled in by later tasks.
-  const titles: Record<string, string> = { settings: "Settings", setup: "Set up Vairë" };
+  // Settings is filled in by a later task.
+  const titles: Record<string, string> = { settings: "Settings" };
 </script>
 
 <main>
   {#if route === "checks"}
     <Checks />
+  {:else if route === "setup"}
+    <Setup />
   {:else if route === "status"}
     <Status />
   {:else}

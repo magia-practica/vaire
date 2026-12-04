@@ -80,7 +80,7 @@ pub fn template() -> String {
 }
 
 /// The macOS account's full name (`id -F`); `None` on other platforms or when the lookup fails.
-fn account_full_name() -> Option<String> {
+pub fn account_full_name() -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Permissions for the app's own windows.",
   "windows": ["setup", "settings", "checks", "status"],
-  "permissions": ["core:default", "dialog:default", "opener:default", "autostart:default"]
+  "permissions": ["core:default", "dialog:default", "opener:default", "autostart:default", "core:window:allow-close"]
 }

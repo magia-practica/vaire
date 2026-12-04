@@ -169,6 +169,33 @@ fn failure(out: &CliOutput) -> String {
     }
 }
 
+/// The account's full name for prefilling step 1 (macOS only; empty elsewhere).
+#[tauri::command]
+pub async fn account_full_name() -> Result<Option<String>, String> {
+    blocking(|| Ok(vaire::init::account_full_name())).await
+}
+
+/// Writes the first-run config: the template with `fields` applied and the system time zone,
+/// validated by `vaire` before it replaces anything. Safe to repeat (going back and forward).
+pub fn write_setup_config(path: &Path, fields: &ConfigFields, timezone: &str) -> Result<()> {
+    let mut fields = fields.clone();
+    fields.timezone = Some(timezone.to_string());
+    save_fields(path, &fields).map(|_| ())
+}
+
+/// Step 7: makes sure the bundled program is where the schedule will point (AppImage), then
+/// writes the config.
+#[tauri::command]
+pub async fn write_new_config(shared: Sh<'_>, fields: ConfigFields) -> Result<(), String> {
+    let shared = shared.inner().clone();
+    blocking(move || {
+        crate::ensure_appimage_program(&shared.bundled)?;
+        let path = config_path().ok_or_else(|| anyhow!("no config location"))?;
+        write_setup_config(&path, &fields, &config_edit::system_timezone())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn sign_in(shared: Sh<'_>, service: String) -> Result<CliOutput, String> {
     let shared = shared.inner().clone();
@@ -395,6 +422,36 @@ mod tests {
             interval_minutes: interval,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn setup_config_loads_back_with_notes_path_and_sources_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("Notes ë");
+        std::fs::create_dir_all(&notes).unwrap();
+        let p = dir.path().join("vaire/config.toml");
+        let f = ConfigFields {
+            owner_name: Some("Rodion Raskolnikov".into()),
+            owner_emails: Some(vec!["rodion.raskolnikov@example.com".into()]),
+            notes_repo_path: Some(notes.clone()),
+            calendar_provider: Some("google".into()),
+            granola: Some(false),
+            gemini: Some(false),
+            yogurt: Some(false),
+            claude_meetings: Some(false),
+            extraction_mode: Some("off".into()),
+            ..Default::default()
+        };
+        write_setup_config(&p, &f, "Europe/Lisbon").unwrap();
+        // Going back and forward writes again without trouble.
+        write_setup_config(&p, &f, "Europe/Lisbon").unwrap();
+        let cfg = vaire::config::load_config(&p).unwrap();
+        assert_eq!(cfg.notes_repo_path, notes);
+        assert_eq!(cfg.timezone.name(), "Europe/Lisbon");
+        assert_eq!(cfg.owner_emails, vec!["rodion.raskolnikov@example.com"]);
+        assert!(!cfg.sources.granola.enabled && !cfg.sources.gemini.enabled);
+        assert!(!cfg.sources.yogurt.enabled && !cfg.sources.claude_meetings.enabled);
+        assert_eq!(cfg.schedule.interval_minutes, 60);
     }
 
     #[test]

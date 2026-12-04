@@ -101,3 +101,23 @@ export const adoptSchedule = () => invoke<CliOutput>("adopt_schedule");
 /** `program` is the scheduled program the prompt showed. */
 export const declineSchedulePrompt = (program: string) => invoke<void>("decline_schedule_prompt", { program });
 export const openNotes = () => invoke<void>("open_notes");
+export const accountFullName = () => invoke<string | null>("account_full_name");
+/** Writes the first-run config (template + these fields + the system time zone). */
+export const writeNewConfig = (fields: ConfigFields) => invoke<void>("write_new_config", { fields });
+
+/** A `ConfigFields` that changes nothing. */
+export const noFields = (): ConfigFields => ({
+  owner_name: null,
+  owner_emails: null,
+  owner_display_name: null,
+  notes_repo_path: null,
+  timezone: null,
+  calendar_provider: null,
+  granola: null,
+  gemini: null,
+  yogurt: null,
+  claude_meetings: null,
+  extraction_mode: null,
+  google_client_file: null,
+  interval_minutes: null,
+});
