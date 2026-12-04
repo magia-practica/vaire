@@ -5,6 +5,8 @@ __pycache__/
 # Signing material must never be committed (the repo is public).
 *.p12
 *.cer
+# Apple's public Developer ID intermediate, not a secret:
+!macos/DeveloperIDG2CA.cer
 *.certSigningRequest
 *.mobileprovision
 *.keychain-db
