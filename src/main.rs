@@ -7,7 +7,8 @@ const USAGE: &str = "usage:
   vaire auth google [--config PATH]
   vaire auth anthropic
   vaire auth anthropic --remove
-  vaire doctor [--config PATH]
+  vaire doctor [--json] [--config PATH]
+  vaire status [--json] [--config PATH]
   vaire init [--config PATH] [--force]
   vaire install-schedule [--config PATH] [--uninstall]
   vaire --version";
@@ -23,6 +24,7 @@ async fn main() -> ExitCode {
         }
         ["sync", rest @ ..] => return sync(rest).await,
         ["doctor", rest @ ..] => return doctor(rest).await,
+        ["status", rest @ ..] => return status(rest),
         ["init", rest @ ..] => return init(rest),
         ["auth", "granola"] => auth_granola().await,
         ["auth", "anthropic"] => auth_anthropic(false),
@@ -173,8 +175,58 @@ fn log_report(r: &vaire::sync::RunReport) {
     }
 }
 
+/// Parses `[--json] [--config PATH]` in any order.
+fn json_config_flags(args: &[&str]) -> Option<(bool, Option<PathBuf>)> {
+    let (mut json, mut config) = (false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--json" => json = true,
+            "--config" => config = Some(PathBuf::from(it.next()?)),
+            _ => return None,
+        }
+    }
+    Some((json, config))
+}
+
+/// `vaire status`: config health, last run, running marker and schedule. Exits 0 even when the
+/// config does not load.
+fn status(args: &[&str]) -> ExitCode {
+    let Some((json, config)) = json_config_flags(args) else { return usage() };
+    let now = chrono::Local::now().fixed_offset();
+    let r = vaire::status::status_report(config.as_deref(), &vaire::sync::default_state_dir(), vaire::schedule::installed(), now);
+    if json {
+        match serde_json::to_string_pretty(&r) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let path = r.config_path.as_ref().map_or("(none)".to_string(), |p| p.display().to_string());
+    match &r.config_error {
+        None => println!("config: {path} (ok)"),
+        Some(e) => println!("config: {path} (error: {e})"),
+    }
+    match &r.last_run {
+        Some(l) => println!("last sync: {} {:?}, {} written", l.finished_at.to_rfc3339(), l.outcome, l.written),
+        None => println!("last sync: never"),
+    }
+    println!("syncing: {}", if r.running_since.is_some() { "yes" } else { "no" });
+    match &r.schedule {
+        Some(s) => match s.interval_minutes {
+            Some(n) => println!("schedule: every {n} minutes, runs {}", s.program.display()),
+            None => println!("schedule: installed, runs {}", s.program.display()),
+        },
+        None => println!("schedule: not installed"),
+    }
+    ExitCode::SUCCESS
+}
+
 async fn doctor(args: &[&str]) -> ExitCode {
-    let Some(config) = config_flag(args) else { return usage() };
+    let Some((json, config)) = json_config_flags(args) else { return usage() };
     let path = match resolve_config(config) {
         Ok(p) => p,
         Err(e) => {
@@ -185,7 +237,14 @@ async fn doctor(args: &[&str]) -> ExitCode {
     let mut failed = false;
     vaire::doctor::run(&path, &mut |c| {
         failed |= c.level == vaire::doctor::Level::Fail;
-        println!("{c}");
+        if json {
+            match serde_json::to_string(&c) {
+                Ok(s) => println!("{s}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+        } else {
+            println!("{c}");
+        }
     })
     .await;
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }

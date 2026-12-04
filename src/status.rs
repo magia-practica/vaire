@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{SourceName, SourceStatus};
+use crate::schedule::InstalledSchedule;
 use crate::sync::RunReport;
 
 pub const LAST_RUN_FILE: &str = "last-run.json";
@@ -151,6 +152,48 @@ pub fn running_since(state_dir: &Path, now: DateTime<FixedOffset>) -> Option<Dat
     (now - r.started_at < Duration::hours(RUNNING_STALE_HOURS)).then_some(r.started_at)
 }
 
+/// What `vaire status` reports: config health, the latest run, whether a run is going, and the
+/// installed schedule. Content-free.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StatusReport {
+    pub app_version: String,
+    pub config_path: Option<PathBuf>,
+    pub config_ok: bool,
+    pub config_error: Option<String>,
+    pub notes_path: Option<PathBuf>,
+    pub last_run: Option<LastRun>,
+    pub running_since: Option<DateTime<FixedOffset>>,
+    pub schedule: Option<InstalledSchedule>,
+}
+
+/// Never fails: a config that does not load is reported in `config_error`.
+pub fn status_report(
+    config_path: Option<&Path>,
+    state_dir: &Path,
+    schedule: Option<InstalledSchedule>,
+    now: DateTime<FixedOffset>,
+) -> StatusReport {
+    let config_path = config_path.map(Path::to_path_buf).or_else(crate::config::default_config_path);
+    let loaded = match &config_path {
+        Some(p) => crate::config::load_config(p).map_err(|e| e.to_string()),
+        None => Err("no config path".to_string()),
+    };
+    let (config_ok, config_error, notes_path) = match loaded {
+        Ok(cfg) => (true, None, Some(cfg.notes_repo_path)),
+        Err(e) => (false, Some(e), None),
+    };
+    StatusReport {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        config_path,
+        config_ok,
+        config_error,
+        notes_path,
+        last_run: read_last_run(state_dir),
+        running_since: running_since(state_dir, now),
+        schedule,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +301,38 @@ mod tests {
         assert!(d.path().join(RUNNING_FILE).exists());
         drop(g);
         assert!(!d.path().join(RUNNING_FILE).exists());
+    }
+
+    #[test]
+    fn status_report_with_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        write_last_run(dir.path(), &run(Outcome::Ok)).unwrap();
+        let missing = dir.path().join("missing.toml");
+        let r = status_report(Some(&missing), dir.path(), None, t("2026-12-04T11:00:00-08:00"));
+        assert!(!r.config_ok);
+        assert!(r.config_error.is_some());
+        assert_eq!(r.notes_path, None);
+        assert_eq!(r.config_path, Some(missing));
+        assert_eq!(r.last_run, Some(run(Outcome::Ok)));
+        assert_eq!(r.app_version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn status_report_reads_last_run_and_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = t("2026-12-04T11:00:00-08:00");
+        write_last_run(dir.path(), &run(Outcome::Degraded)).unwrap();
+        std::fs::write(
+            dir.path().join(RUNNING_FILE),
+            r#"{"started_at":"2026-12-04T10:59:00-08:00"}"#,
+        )
+        .unwrap();
+        let sched = InstalledSchedule { program: PathBuf::from("/usr/bin/vaire"), interval_minutes: Some(30) };
+        let r = status_report(Some(&dir.path().join("nope.toml")), dir.path(), Some(sched.clone()), now);
+        assert_eq!(r.last_run.unwrap().outcome, Outcome::Degraded);
+        assert_eq!(r.running_since, Some(t("2026-12-04T10:59:00-08:00")));
+        assert_eq!(r.schedule, Some(sched));
+        let json = serde_json::to_string(&status_report(None, dir.path(), None, now)).unwrap();
+        let _: StatusReport = serde_json::from_str(&json).unwrap();
     }
 }
