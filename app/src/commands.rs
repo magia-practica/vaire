@@ -17,7 +17,7 @@ use vaire::status::StatusReport;
 
 use crate::cli::{self, CliOutput, SyncStart};
 use crate::config_edit::{self, ConfigFields};
-use crate::menu::MenuModel;
+use crate::menu::{window_target, MenuModel};
 use crate::{apply_report, config_path, current_model, prefs, recompute_mismatch, refresh, Shared};
 
 type Sh<'a> = State<'a, Arc<Shared>>;
@@ -80,15 +80,10 @@ pub async fn run_checks(shared: Sh<'_>) -> Result<Vec<CheckLine>, String> {
 pub async fn sync_now(app: AppHandle, shared: Sh<'_>) -> Result<SyncNow, String> {
     let shared = shared.inner().clone();
     blocking(move || {
-        let r = match shared.cli.sync_now()? {
+        Ok(match crate::start_sync(&app, &shared)? {
             SyncStart::Started => SyncNow::Started,
-            SyncStart::AlreadyRunning => {
-                crate::mark_already_syncing(&shared);
-                SyncNow::AlreadyRunning
-            }
-        };
-        refresh(&app, &shared);
-        Ok(r)
+            SyncStart::AlreadyRunning => SyncNow::AlreadyRunning,
+        })
     })
     .await
 }
@@ -99,20 +94,18 @@ pub async fn open_window(
     label: String,
     section: Option<String>,
 ) -> Result<(), String> {
-    let (title, route) = match label.as_str() {
-        "setup" => ("Set up Vairë", "setup".to_string()),
-        "settings" => (
-            "Vairë Settings",
-            section.map_or("settings".to_string(), |s| format!("settings/{s}")),
-        ),
-        "checks" => ("Vairë checks", "checks".to_string()),
-        "status" => ("Vairë", "status".to_string()),
-        _ => return Err("unknown window".to_string()),
-    };
+    let (title, route) = window_target(&label, section.as_deref())?;
     // Window creation must happen on the main thread.
+    let (tx, rx) = tauri::async_runtime::channel::<Result<(), String>>(1);
     let handle = app.clone();
-    app.run_on_main_thread(move || crate::open_window(&handle, &label, title, &route))
-        .map_err(|_| "cannot open the window".to_string())
+    app.run_on_main_thread(move || {
+        let _ = tx.try_send(crate::open_window(&handle, &label, title, &route));
+    })
+    .map_err(|_| "cannot open the window".to_string())?;
+    let mut rx = rx;
+    rx.recv()
+        .await
+        .unwrap_or_else(|| Err("cannot open the window".to_string()))
 }
 
 #[tauri::command]
@@ -370,35 +363,17 @@ pub async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     .await
 }
 
-/// Remembers that the person chose to keep the schedule's current program.
+/// Remembers that the person chose to keep `program`, the schedule's program shown in the prompt.
 #[tauri::command]
-pub async fn decline_schedule_prompt(shared: Sh<'_>) -> Result<(), String> {
+pub async fn decline_schedule_prompt(shared: Sh<'_>, program: PathBuf) -> Result<(), String> {
     let shared = shared.inner().clone();
-    blocking(move || {
-        let report = shared.cli.status()?;
-        match report.schedule {
-            Some(s) => prefs::decline_schedule_prompt(&shared.state_dir, &s.program),
-            None => Ok(()),
-        }
-    })
-    .await
+    blocking(move || prefs::decline_schedule_prompt(&shared.state_dir, &program)).await
 }
 
 #[tauri::command]
 pub async fn open_notes(app: AppHandle, shared: Sh<'_>) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
     let shared = shared.inner().clone();
-    blocking(move || {
-        let path = shared
-            .cli
-            .status()?
-            .notes_path
-            .ok_or_else(|| anyhow!("no notes folder is set"))?;
-        app.opener()
-            .open_path(path.to_string_lossy(), None::<&str>)
-            .map_err(|_| anyhow!("cannot open the notes folder"))
-    })
-    .await
+    blocking(move || crate::open_notes_folder(&app, &shared)).await
 }
 
 #[cfg(all(test, unix))]
@@ -473,6 +448,8 @@ mod tests {
         assert_eq!(git_kind_of(&root), "none");
         let git = |args: &[&str]| {
             assert!(Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .current_dir(&root)
                 .output()

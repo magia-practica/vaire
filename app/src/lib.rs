@@ -137,7 +137,7 @@ pub fn run() {
                 // No tray (e.g. GNOME without the AppIndicator extension): the status window
                 // is the app's face instead. It polls, so it stays current without a tray.
                 eprintln!("vaire-menubar: no tray icon ({})", error_kind(&e));
-                open_window(app.app_handle(), "status", "Vairë", "status");
+                let _ = open_window(app.app_handle(), "status", "Vairë", "status");
             }
             // The schedule check and the status-file watcher run with or without a tray.
             start_background(app.app_handle(), &shared);
@@ -327,26 +327,23 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
         SYNC_ID => {
             let (app, shared) = (app.clone(), shared.clone());
             std::thread::spawn(move || {
-                match shared.cli.sync_now() {
-                    Ok(SyncStart::Started) => {}
-                    Ok(SyncStart::AlreadyRunning) => mark_already_syncing(&shared),
-                    Err(_) => eprintln!("vaire-menubar: could not start a sync"),
+                if start_sync(&app, &shared).is_err() {
+                    eprintln!("vaire-menubar: could not start a sync");
                 }
-                refresh(&app, &shared);
             });
         }
         NOTES_ID => {
             let (app, shared) = (app.clone(), shared.clone());
             std::thread::spawn(move || {
-                if let Ok(report) = shared.cli.status() {
-                    if let Some(path) = report.notes_path {
-                        let _ = app.opener().open_path(path.to_string_lossy(), None::<&str>);
-                    }
-                }
+                let _ = open_notes_folder(&app, &shared);
             });
         }
-        SETTINGS_ID => open_window(app, "settings", "Vairë Settings", "settings"),
-        CHECKS_ID => open_window(app, "checks", "Vairë checks", "checks"),
+        SETTINGS_ID => {
+            let _ = open_window(app, "settings", "Vairë Settings", "settings");
+        }
+        CHECKS_ID => {
+            let _ = open_window(app, "checks", "Vairë checks", "checks");
+        }
         other if other.starts_with("cond-") => {
             let section = other["cond-".len()..].parse::<usize>().ok().and_then(|i| {
                 current_model(shared)
@@ -355,13 +352,13 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
                     .map(|(_, s)| *s)
             });
             match section {
-                Some("checks") => open_window(app, "checks", "Vairë checks", "checks"),
-                Some(section) => open_window(
+                Some("checks") => drop(open_window(app, "checks", "Vairë checks", "checks")),
+                Some(section) => drop(open_window(
                     app,
                     "settings",
                     "Vairë Settings",
                     &format!("settings/{section}"),
-                ),
+                )),
                 None => {}
             }
         }
@@ -372,18 +369,53 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
 /// Shows the window with this label, creating it on the UI route `#/<route>` if needed. A
 /// window that is already open is sent to the route too (the page listens for `hashchange`).
 /// Only call with fixed labels and routes: the route is placed in a script.
-pub(crate) fn open_window(app: &AppHandle, label: &str, title: &str, route: &str) {
+pub(crate) fn open_window(
+    app: &AppHandle,
+    label: &str,
+    title: &str,
+    route: &str,
+) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(label) {
-        let _ = w.eval(format!("location.hash = '#/{route}'"));
+        // The route is JSON-quoted, never pasted into the script as raw text.
+        let hash =
+            serde_json::to_string(&format!("#/{route}")).map_err(|_| "cannot open the window")?;
+        let _ = w.eval(format!("location.hash = {hash}"));
         let _ = w.show();
         let _ = w.set_focus();
-        return;
+        return Ok(());
     }
     let url = WebviewUrl::App(format!("index.html#/{route}").into());
-    let _ = WebviewWindowBuilder::new(app, label, url)
+    WebviewWindowBuilder::new(app, label, url)
         .title(title)
         .inner_size(480.0, 600.0)
-        .build();
+        .build()
+        .map(|_| ())
+        .map_err(|e| {
+            eprintln!("vaire-menubar: cannot open a window ({})", error_kind(&e));
+            "cannot open the window".to_string()
+        })
+}
+
+/// Sync now: starts a run, or notes that one is already going. Blocks briefly.
+pub(crate) fn start_sync(app: &AppHandle, shared: &Arc<Shared>) -> anyhow::Result<SyncStart> {
+    let r = shared.cli.sync_now();
+    if let Ok(SyncStart::AlreadyRunning) = r {
+        mark_already_syncing(shared);
+    }
+    refresh(app, shared);
+    r
+}
+
+/// Opens the notes folder in the system's file manager.
+pub(crate) fn open_notes_folder(app: &AppHandle, shared: &Arc<Shared>) -> anyhow::Result<()> {
+    let path = shared
+        .cli
+        .status()?
+        .notes_path
+        .ok_or_else(|| anyhow::anyhow!("no notes folder is set"))?;
+    app.opener()
+        .open_path(path.to_string_lossy(), None::<&str>)
+        .map_err(|_| anyhow::anyhow!("cannot open the notes folder"))
 }
 
 #[cfg(test)]

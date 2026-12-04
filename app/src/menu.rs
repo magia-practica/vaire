@@ -102,6 +102,33 @@ pub fn with_already_syncing(mut model: MenuModel) -> MenuModel {
     model
 }
 
+/// Every Settings section id a window may be opened on (the ids `section` and the mismatch
+/// line use, plus the ones the settings page adds).
+pub const SECTIONS: &[&str] = &[
+    "sources", "google", "actions", "notes", "schedule", "checks",
+];
+
+/// Window title and UI route for a window label and optional section. Both are checked against
+/// fixed lists, so the route is safe to hand to the page.
+pub fn window_target(
+    label: &str,
+    section: Option<&str>,
+) -> Result<(&'static str, String), &'static str> {
+    if section.is_some_and(|s| !SECTIONS.contains(&s)) {
+        return Err("unknown section");
+    }
+    match label {
+        "setup" => Ok(("Set up Vairë", "setup".to_string())),
+        "settings" => Ok((
+            "Vairë Settings",
+            section.map_or("settings".to_string(), |s| format!("settings/{s}")),
+        )),
+        "checks" => Ok(("Vairë checks", "checks".to_string())),
+        "status" => Ok(("Vairë", "status".to_string())),
+        _ => Err("unknown window"),
+    }
+}
+
 /// How long "Already syncing" is kept when running.json was never seen after Sync now found a
 /// run going (the marker may lag the lock): two poll cycles.
 pub const ALREADY_SYNCING_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -302,6 +329,44 @@ mod tests {
             true,
             Duration::from_secs(3600)
         ));
+    }
+
+    #[test]
+    fn window_target_allows_only_known_labels_and_sections() {
+        assert_eq!(
+            window_target("settings", Some("google")).unwrap().1,
+            "settings/google"
+        );
+        assert_eq!(window_target("checks", None).unwrap().1, "checks");
+        for bad in ["x'; alert(1); '", "", "../x", "sources/x"] {
+            assert_eq!(window_target("settings", Some(bad)), Err("unknown section"));
+        }
+        assert_eq!(
+            window_target("x'; alert(1); '", None),
+            Err("unknown window")
+        );
+        // Every section the menu can produce is allowed.
+        for (_, s) in menu_model(
+            Some(&run(
+                "2026-12-04T09:00:00-08:00",
+                0,
+                0,
+                &[
+                    "granola_auth",
+                    "google_auth",
+                    "extraction_key",
+                    "git_pull",
+                    "sync_failed",
+                ],
+            )),
+            None,
+            true,
+            at(NOW),
+        )
+        .condition_lines
+        {
+            assert!(SECTIONS.contains(&s), "{s}");
+        }
     }
 
     #[test]

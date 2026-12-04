@@ -98,5 +98,6 @@ export const installSchedule = () => invoke<CliOutput>("install_schedule");
 export const removeSchedule = () => invoke<CliOutput>("remove_schedule");
 export const setAutostart = (on: boolean) => invoke<void>("set_autostart", { on });
 export const adoptSchedule = () => invoke<CliOutput>("adopt_schedule");
-export const declineSchedulePrompt = () => invoke<void>("decline_schedule_prompt");
+/** `program` is the scheduled program the prompt showed. */
+export const declineSchedulePrompt = (program: string) => invoke<void>("decline_schedule_prompt", { program });
 export const openNotes = () => invoke<void>("open_notes");
