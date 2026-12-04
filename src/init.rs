@@ -31,6 +31,12 @@ finalize_after_hours = 48
 # Each run re-reads this many hours before the last successful run.
 overlap_hours = 6
 
+# ---- Schedule -------------------------------------------------------------
+# How often the scheduled sync runs, in minutes: 15, 30, 60, 120 or 240.
+# Run `vaire install-schedule` again after changing it.
+[schedule]
+interval_minutes = 60
+
 # ---- Calendar -------------------------------------------------------------
 [calendar]
 # "google" (any OS) or "eventkit" (macOS only; needs the signed Vaire.app).
@@ -132,6 +138,7 @@ mod tests {
         assert!(t.contains("\nowner_name = \"\"\n"), "{t}");
         assert!(t.contains("\nowner_emails = []\n"));
         assert!(t.contains("\nnotes_repo_path = \"\"\n"));
+        assert!(t.contains("[schedule]\ninterval_minutes = 60"), "{t}");
         // Filled in, every other key spelled out equals the built-in defaults.
         let filled = t
             .replace("\nowner_name = \"\"\n", "\nowner_name = \"K\"\n")

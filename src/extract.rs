@@ -412,7 +412,7 @@ mod tests {
             notes_repo_path: "r".into(), notes_folder: "n".into(), owner_name: "O".into(), owner_emails: vec!["o@example.com".into()], owner_display_name: None,
             timezone: chrono_tz::UTC, backfill_start: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), backfill_batch_size: 1,
             finalize_after_hours: 48, overlap_hours: 6, calendar: Default::default(), sources: Default::default(),
-            extraction: Default::default(), google: Default::default(),
+            extraction: Default::default(), google: Default::default(), schedule: Default::default(),
         };
         let x = parse_output(out, &notes, &cfg).unwrap();
         assert_eq!(x.action_items[0].text, "a b");

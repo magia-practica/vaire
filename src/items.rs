@@ -145,6 +145,7 @@ mod tests {
             sources: SourcesConfig::default(),
             extraction: ExtractionConfig::default(),
             google: GoogleConfig::default(),
+            schedule: Default::default(),
         }
     }
 

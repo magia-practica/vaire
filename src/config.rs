@@ -20,6 +20,24 @@ pub enum ConfigError {
     EventKitUnsupported,
     #[error("extraction.mode must be \"claude\", \"api\" or \"off\", not {0:?}")]
     BadExtractionMode(String),
+    #[error("schedule.interval_minutes must be 15, 30, 60, 120 or 240, not {0}")]
+    BadInterval(u32),
+}
+
+/// The sync intervals `[schedule] interval_minutes` accepts.
+pub const ALLOWED_INTERVALS: [u32; 5] = [15, 30, 60, 120, 240];
+
+/// `[schedule]`: how often the scheduled sync runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    pub interval_minutes: u32,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self { interval_minutes: 60 }
+    }
 }
 
 /// EventKit exists only on macOS; choosing it elsewhere is a configuration error.
@@ -156,6 +174,7 @@ pub struct Config {
     pub sources: SourcesConfig,
     pub extraction: ExtractionConfig,
     pub google: GoogleConfig,
+    pub schedule: ScheduleConfig,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +198,8 @@ struct Raw {
     extraction: RawExtraction,
     #[serde(default)]
     google: GoogleConfig,
+    #[serde(default)]
+    schedule: ScheduleConfig,
 }
 
 /// `~/.config/vaire/config.toml`; `%APPDATA%\vaire\config.toml` on Windows.
@@ -245,6 +266,9 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     };
 
     check_provider(raw.calendar.provider, cfg!(target_os = "macos"))?;
+    if !ALLOWED_INTERVALS.contains(&raw.schedule.interval_minutes) {
+        return Err(ConfigError::BadInterval(raw.schedule.interval_minutes));
+    }
 
     // Path-valued keys accept a leading `~`. The runner is a command name or a path; only a
     // path form (`~/…`) changes.
@@ -277,6 +301,7 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
         sources,
         extraction,
         google,
+        schedule: raw.schedule,
     })
 }
 
@@ -400,6 +425,30 @@ mod tests {
         assert_eq!(cfg.extraction.runner, "claude");
         assert_eq!(cfg.extraction.model, "claude-sonnet-5-5");
         assert_eq!(cfg.google.client_file, None);
+    }
+
+    #[test]
+    fn interval_defaults_to_60() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), &valid_text(&[]));
+        assert_eq!(load_config(&p).unwrap().schedule.interval_minutes, 60);
+        assert_eq!(ScheduleConfig::default().interval_minutes, 60);
+    }
+
+    #[test]
+    fn interval_120_parses() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), &format!("{}[schedule]\ninterval_minutes = 120\n", valid_text(&[])));
+        assert_eq!(load_config(&p).unwrap().schedule.interval_minutes, 120);
+    }
+
+    #[test]
+    fn interval_45_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), &format!("{}[schedule]\ninterval_minutes = 45\n", valid_text(&[])));
+        let err = load_config(&p).unwrap_err();
+        assert!(matches!(err, ConfigError::BadInterval(45)), "{err:?}");
+        assert_eq!(err.to_string(), "schedule.interval_minutes must be 15, 30, 60, 120 or 240, not 45");
     }
 
     #[test]
