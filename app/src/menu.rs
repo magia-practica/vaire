@@ -102,11 +102,20 @@ pub fn with_already_syncing(mut model: MenuModel) -> MenuModel {
     model
 }
 
-/// Every Settings section id a window may be opened on (the ids `section` and the mismatch
-/// line use, plus the ones the settings page adds).
+/// Every Settings section id a window may be opened on, in page order.
 pub const SECTIONS: &[&str] = &[
-    "sources", "google", "actions", "notes", "schedule", "checks",
+    "you", "notes", "calendar", "sources", "google", "actions", "schedule", "advanced",
 ];
+
+/// The window and optional Settings section a menu condition line opens. `checks` (the
+/// sync_failed condition) is its own window, not a Settings section.
+pub fn condition_target(section: &'static str) -> (&'static str, Option<&'static str>) {
+    if section == "checks" {
+        ("checks", None)
+    } else {
+        ("settings", Some(section))
+    }
+}
 
 /// Window title and UI route for a window label and optional section. Both are checked against
 /// fixed lists, so the route is safe to hand to the page.
@@ -152,12 +161,18 @@ pub fn keep_already_syncing(
     }
 }
 
-/// True when the installed schedule runs a different program than this app's bundled one.
-pub fn schedule_mismatch(
-    installed: Option<&vaire::schedule::InstalledSchedule>,
-    bundled: &std::path::Path,
-) -> bool {
-    installed.is_some_and(|s| s.program != bundled)
+/// True when the installed schedule runs a different program than this app's bundled one
+/// (`sidecar`). Both paths are canonicalized, so a symlink to the bundled copy is the same
+/// program; an installed path that cannot be canonicalized (it is gone) is compared as given.
+pub fn schedule_mismatch(installed: Option<&std::path::Path>, sidecar: &std::path::Path) -> bool {
+    let Some(installed) = installed else {
+        return false;
+    };
+    match (installed.canonicalize(), sidecar.canonicalize()) {
+        (Ok(a), Ok(b)) => a != b,
+        // The installed program is gone, or the sidecar cannot be resolved: compare as given.
+        _ => installed != sidecar,
+    }
 }
 
 #[cfg(test)]
@@ -345,7 +360,7 @@ mod tests {
             window_target("x'; alert(1); '", None),
             Err("unknown window")
         );
-        // Every section the menu can produce is allowed.
+        // Every section the menu can produce opens a real window and section.
         for (_, s) in menu_model(
             Some(&run(
                 "2026-12-04T09:00:00-08:00",
@@ -365,25 +380,35 @@ mod tests {
         )
         .condition_lines
         {
-            assert!(SECTIONS.contains(&s), "{s}");
+            let (label, section) = condition_target(s);
+            assert!(window_target(label, section).is_ok(), "{s}");
         }
+        assert_eq!(condition_target("checks"), ("checks", None));
+        assert_eq!(condition_target("google"), ("settings", Some("google")));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn mismatch_compares_programs() {
-        use vaire::schedule::InstalledSchedule;
-        let s = InstalledSchedule {
-            program: "/a/vaire".into(),
-            interval_minutes: Some(60),
-        };
-        assert!(!schedule_mismatch(
-            Some(&s),
-            std::path::Path::new("/a/vaire")
-        ));
-        assert!(schedule_mismatch(
-            Some(&s),
-            std::path::Path::new("/b/vaire")
-        ));
-        assert!(!schedule_mismatch(None, std::path::Path::new("/b/vaire")));
+    fn schedule_mismatch_compares_canonical_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("Vaire.app/vaire");
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, "").unwrap();
+        // The same path, and a symlink to the sidecar, are the same program.
+        assert!(!schedule_mismatch(Some(&sidecar), &sidecar));
+        let link = dir.path().join("bin-vaire");
+        std::os::unix::fs::symlink(&sidecar, &link).unwrap();
+        assert!(!schedule_mismatch(Some(&link), &sidecar));
+        // Another copy differs, whether or not it exists.
+        let other = dir.path().join(".cargo/bin/vaire");
+        assert!(schedule_mismatch(Some(&other), &sidecar));
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "").unwrap();
+        assert!(schedule_mismatch(Some(&other), &sidecar));
+        // No schedule, no mismatch.
+        assert!(!schedule_mismatch(None, &sidecar));
+        // A sidecar that does not exist (a dev build) still equals itself as given.
+        let missing = dir.path().join("target/debug/vaire");
+        assert!(!schedule_mismatch(Some(&missing), &missing));
     }
 }

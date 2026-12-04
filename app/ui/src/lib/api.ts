@@ -101,6 +101,10 @@ export const adoptSchedule = () => invoke<CliOutput>("adopt_schedule");
 /** `program` is the scheduled program the prompt showed. */
 export const declineSchedulePrompt = (program: string) => invoke<void>("decline_schedule_prompt", { program });
 export const openNotes = () => invoke<void>("open_notes");
+export const openConfigFile = () => invoke<void>("open_config_file");
+export const openLogsFolder = () => invoke<void>("open_logs_folder");
+export const appVersion = () => invoke<string>("app_version");
+export const autostartEnabled = () => invoke<boolean>("autostart_enabled");
 export const accountFullName = () => invoke<string | null>("account_full_name");
 /** Writes the first-run config (template + these fields + the system time zone). */
 export const writeNewConfig = (fields: ConfigFields) => invoke<void>("write_new_config", { fields });

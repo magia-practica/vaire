@@ -340,13 +340,15 @@ pub async fn git_kind(path: PathBuf) -> Result<String, String> {
     blocking(move || Ok(git_kind_of(&path).to_string())).await
 }
 
+/// Writes the schedule with this app's bundled program and re-reads it. Blocks.
+pub(crate) fn install_blocking(app: &AppHandle, shared: &Arc<Shared>) -> Result<CliOutput> {
+    let out = shared.cli.run_with_config(&["install-schedule"], None)?;
+    recompute_mismatch(app, shared);
+    Ok(out)
+}
+
 async fn install(app: AppHandle, shared: Arc<Shared>) -> Result<CliOutput, String> {
-    blocking(move || {
-        let out = shared.cli.run_with_config(&["install-schedule"], None)?;
-        recompute_mismatch(&app, &shared);
-        Ok(out)
-    })
-    .await
+    blocking(move || install_blocking(&app, &shared)).await
 }
 
 #[tauri::command]
@@ -401,6 +403,51 @@ pub async fn decline_schedule_prompt(shared: Sh<'_>, program: PathBuf) -> Result
 pub async fn open_notes(app: AppHandle, shared: Sh<'_>) -> Result<(), String> {
     let shared = shared.inner().clone();
     blocking(move || crate::open_notes_folder(&app, &shared)).await
+}
+
+/// Opens `config.toml` in the person's editor (the system's default for the file).
+#[tauri::command]
+pub async fn open_config_file(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let path = config_path()
+            .filter(|p| p.exists())
+            .ok_or_else(|| anyhow!("there is no config file yet"))?;
+        open_path(&app, &path, "the config file")
+    })
+    .await
+}
+
+/// Opens the log folder, creating it if nothing has logged yet.
+#[tauri::command]
+pub async fn open_logs_folder(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let dir = vaire::logging::log_dir().ok_or_else(|| anyhow!("no log folder location"))?;
+        std::fs::create_dir_all(&dir).map_err(|_| anyhow!("cannot create the log folder"))?;
+        open_path(&app, &dir, "the log folder")
+    })
+    .await
+}
+
+fn open_path(app: &AppHandle, path: &Path, what: &str) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_path(path.to_string_lossy(), None::<&str>)
+        .map_err(|_| anyhow!("cannot open {what}"))
+}
+
+#[tauri::command]
+pub fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+pub async fn autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        app.autolaunch()
+            .is_enabled()
+            .map_err(|_| anyhow!("cannot read the login item"))
+    })
+    .await
 }
 
 #[cfg(all(test, unix))]

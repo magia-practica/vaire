@@ -13,11 +13,13 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::cli::{Cli, SyncStart};
 use crate::menu::{
-    keep_already_syncing, menu_model, schedule_mismatch, with_already_syncing, Icon, MenuModel,
+    condition_target, keep_already_syncing, menu_model, schedule_mismatch, window_target,
+    with_already_syncing, Icon, MenuModel,
 };
 
 const TRAY_ID: &str = "vaire";
@@ -71,7 +73,10 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Records what a status report says about the schedule.
 pub(crate) fn apply_report(shared: &Shared, report: &vaire::status::StatusReport) {
-    *shared.mismatch.lock().unwrap() = schedule_mismatch(report.schedule.as_ref(), &shared.bundled);
+    *shared.mismatch.lock().unwrap() = schedule_mismatch(
+        report.schedule.as_ref().map(|s| s.program.as_path()),
+        &shared.bundled,
+    );
 }
 
 /// Re-reads the installed schedule (after install, adopt, remove or an interval change) and
@@ -81,6 +86,59 @@ pub(crate) fn recompute_mismatch(app: &AppHandle, shared: &Arc<Shared>) {
         apply_report(shared, &report);
     }
     refresh(app, shared);
+}
+
+/// The installed program to ask about, when the schedule runs a different copy than `bundled`
+/// and the person has not already said to keep that program.
+pub(crate) fn schedule_prompt_program(
+    installed: Option<&std::path::Path>,
+    bundled: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    let program = installed?;
+    (schedule_mismatch(Some(program), bundled)
+        && !prefs::schedule_prompt_declined(state_dir, program))
+    .then(|| program.to_path_buf())
+}
+
+pub const DIFFERENT_COPY_TEXT: &str =
+    "Vairë is syncing with a different copy of the program. Use this app's copy from now on?";
+
+/// At launch: reads the schedule, refreshes the tray, and (once setup is complete) offers to
+/// move a schedule that runs another copy of `vaire` to this app's bundled one. Runs off the
+/// main thread; the dialog blocks it until answered.
+fn check_schedule_at_launch(app: &AppHandle, shared: &Arc<Shared>) {
+    let report = shared.cli.status().ok();
+    if let Some(r) = &report {
+        apply_report(shared, r);
+    }
+    refresh(app, shared);
+    // No config yet means setup is open and will install the schedule itself.
+    if config_path().is_none_or(|p| !p.exists()) {
+        return;
+    }
+    let installed = report
+        .as_ref()
+        .and_then(|r| r.schedule.as_ref())
+        .map(|s| s.program.as_path());
+    let Some(program) = schedule_prompt_program(installed, &shared.bundled, &shared.state_dir)
+    else {
+        return;
+    };
+    let yes = app
+        .dialog()
+        .message(DIFFERENT_COPY_TEXT)
+        .title("Vairë")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::YesNo)
+        .blocking_show();
+    if yes {
+        if commands::install_blocking(app, shared).is_err() {
+            eprintln!("vaire-menubar: could not switch the schedule");
+        }
+    } else if prefs::decline_schedule_prompt(&shared.state_dir, &program).is_err() {
+        eprintln!("vaire-menubar: could not remember the choice");
+    }
 }
 
 /// The name of an error's variant, never its message (messages can carry content).
@@ -129,6 +187,10 @@ pub fn run() {
             commands::adopt_schedule,
             commands::decline_schedule_prompt,
             commands::open_notes,
+            commands::open_config_file,
+            commands::open_logs_folder,
+            commands::app_version,
+            commands::autostart_enabled,
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -143,7 +205,10 @@ pub fn run() {
             }
             // AppImage: refresh the program copy at every launch.
             if let Err(e) = ensure_appimage_program(&shared.bundled) {
-                eprintln!("vaire-menubar: cannot copy the program ({})", error_kind(&e));
+                eprintln!(
+                    "vaire-menubar: cannot copy the program ({})",
+                    error_kind(&e)
+                );
             }
             // First run: no config file yet, so setup is the first thing the person sees.
             if config_path().is_some_and(|p| !p.exists()) {
@@ -321,7 +386,7 @@ fn build_tray(app: &AppHandle, shared: &Arc<Shared>) -> tauri::Result<()> {
 fn start_background(app: &AppHandle, shared: &Arc<Shared>) {
     // The schedule check runs the program, so keep it off the main thread.
     let (app2, shared2) = (app.clone(), shared.clone());
-    std::thread::spawn(move || recompute_mismatch(&app2, &shared2));
+    std::thread::spawn(move || check_schedule_at_launch(&app2, &shared2));
 
     // Rebuild when the status files change (a scheduled run, or Sync now).
     let (app3, shared3) = (app.clone(), shared.clone());
@@ -370,21 +435,16 @@ fn on_menu_event(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
             let _ = open_window(app, "checks", "Vairë checks", "checks");
         }
         other if other.starts_with("cond-") => {
-            let section = other["cond-".len()..].parse::<usize>().ok().and_then(|i| {
+            let target = other["cond-".len()..].parse::<usize>().ok().and_then(|i| {
                 current_model(shared)
                     .condition_lines
                     .get(i)
-                    .map(|(_, s)| *s)
+                    .map(|(_, s)| condition_target(s))
             });
-            match section {
-                Some("checks") => drop(open_window(app, "checks", "Vairë checks", "checks")),
-                Some(section) => drop(open_window(
-                    app,
-                    "settings",
-                    "Vairë Settings",
-                    &format!("settings/{section}"),
-                )),
-                None => {}
+            if let Some((label, section)) = target {
+                if let Ok((title, route)) = window_target(label, section) {
+                    let _ = open_window(app, label, title, &route);
+                }
             }
         }
         _ => {}
@@ -454,6 +514,34 @@ mod tests {
         assert_eq!(
             override_from(Some("/tmp/c.toml".into())),
             Some(PathBuf::from("/tmp/c.toml"))
+        );
+    }
+
+    #[test]
+    fn prompt_only_for_an_undeclined_different_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("app/vaire");
+        let other = PathBuf::from("/home/sonia/.cargo/bin/vaire");
+        let state = dir.path().join("state");
+        assert_eq!(schedule_prompt_program(None, &bundled, &state), None);
+        assert_eq!(
+            schedule_prompt_program(Some(&bundled), &bundled, &state),
+            None
+        );
+        assert_eq!(
+            schedule_prompt_program(Some(&other), &bundled, &state),
+            Some(other.clone())
+        );
+        prefs::decline_schedule_prompt(&state, &other).unwrap();
+        assert_eq!(
+            schedule_prompt_program(Some(&other), &bundled, &state),
+            None
+        );
+        // A different program asks again.
+        let older = PathBuf::from("/Applications/Old.app/vaire");
+        assert_eq!(
+            schedule_prompt_program(Some(&older), &bundled, &state),
+            Some(older)
         );
     }
 
