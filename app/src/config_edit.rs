@@ -26,19 +26,65 @@ pub struct ConfigFields {
 }
 
 /// Sets `item[key]` to `new`, keeping the old value's comments and spacing when it had one.
-fn set_value(table: &mut Table, key: &str, mut new: Value) {
-    // Replace in place: re-inserting would drop the comment lines above the key.
+/// Does the value already in the file mean `new`? Arrays compare by element, so layout is
+/// irrelevant; with `is_path` a leading `~` in the file's text counts as the home folder.
+fn same_value(old: &Value, new: &Value, is_path: bool) -> bool {
+    match (old, new) {
+        (Value::String(o), Value::String(n)) => {
+            o.value() == n.value()
+                || (is_path && expand_home(o.value()).is_some_and(|e| e == *n.value()))
+        }
+        (Value::Integer(o), Value::Integer(n)) => o.value() == n.value(),
+        (Value::Boolean(o), Value::Boolean(n)) => o.value() == n.value(),
+        (Value::Array(o), Value::Array(n)) => {
+            o.len() == n.len() && o.iter().zip(n.iter()).all(|(a, b)| same_value(a, b, false))
+        }
+        _ => false,
+    }
+}
+
+/// `~` or `~/rest` with the home folder substituted, as `load_config` reads it.
+fn expand_home(s: &str) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)?;
+    let rest = s
+        .strip_prefix("~/")
+        .or_else(|| if cfg!(windows) { s.strip_prefix("~\\") } else { None });
+    let p = match (s, rest) {
+        ("~", _) => home,
+        (_, Some(r)) => home.join(r),
+        _ => return None,
+    };
+    p.to_str().map(str::to_string)
+}
+
+/// Sets `table[key]` to `new` unless the file already says the same thing. A key that is absent
+/// is also left absent when `new` is the default `load_config` would use anyway.
+fn set_value_as(table: &mut Table, key: &str, mut new: Value, is_path: bool, default: Option<Value>) {
     match table.get_mut(key) {
         Some(item) if item.is_value() => {
+            if item.as_value().is_some_and(|old| same_value(old, &new, is_path)) {
+                return;
+            }
+            // Replace in place: re-inserting would drop the comment lines above the key.
             if let Some(old) = item.as_value() {
                 *new.decor_mut() = old.decor().clone();
             }
             *item = Item::Value(new);
         }
         _ => {
+            if table.get(key).is_none() && default.is_some_and(|d| same_value(&d, &new, false)) {
+                return;
+            }
             table.insert(key, Item::Value(new));
         }
     }
+}
+
+fn set_value(table: &mut Table, key: &str, new: Value) {
+    set_value_as(table, key, new, false, None)
 }
 
 /// The table at `name` under `parent`, created when missing. A key of another type is an error.
@@ -70,16 +116,16 @@ pub fn apply_fields(text: &str, f: &ConfigFields) -> Result<String> {
         set_value(root, "owner_emails", v.iter().map(String::as_str).collect());
     }
     if let Some(v) = &f.owner_display_name {
-        set_value(root, "owner_display_name", v.as_str().into());
+        set_value_as(root, "owner_display_name", v.as_str().into(), false, Some("".into()));
     }
     if let Some(v) = &f.notes_repo_path {
-        set_value(root, "notes_repo_path", path_str(v)?.into());
+        set_value_as(root, "notes_repo_path", path_str(v)?.into(), true, None);
     }
     if let Some(v) = &f.timezone {
-        set_value(root, "timezone", v.as_str().into());
+        set_value_as(root, "timezone", v.as_str().into(), false, Some("America/Los_Angeles".into()));
     }
     if let Some(v) = &f.calendar_provider {
-        set_value(table_mut(root, "calendar")?, "provider", v.as_str().into());
+        set_value_as(table_mut(root, "calendar")?, "provider", v.as_str().into(), false, Some("google".into()));
     }
     let sources = [
         ("granola", f.granola),
@@ -90,17 +136,17 @@ pub fn apply_fields(text: &str, f: &ConfigFields) -> Result<String> {
     for (name, enabled) in sources {
         if let Some(on) = enabled {
             let all = table_mut(root, "sources")?;
-            set_value(table_mut(all, name)?, "enabled", on.into());
+            set_value_as(table_mut(all, name)?, "enabled", on.into(), false, Some(true.into()));
         }
     }
     if let Some(v) = &f.extraction_mode {
-        set_value(table_mut(root, "extraction")?, "mode", v.as_str().into());
+        set_value_as(table_mut(root, "extraction")?, "mode", v.as_str().into(), false, Some("claude".into()));
     }
     if let Some(v) = &f.google_client_file {
-        set_value(table_mut(root, "google")?, "client_file", path_str(v)?.into());
+        set_value_as(table_mut(root, "google")?, "client_file", path_str(v)?.into(), true, None);
     }
     if let Some(v) = f.interval_minutes {
-        set_value(table_mut(root, "schedule")?, "interval_minutes", i64::from(v).into());
+        set_value_as(table_mut(root, "schedule")?, "interval_minutes", i64::from(v).into(), false, Some(60i64.into()));
     }
     Ok(doc.to_string())
 }
@@ -208,17 +254,30 @@ provider = "google"
     }
 
     #[test]
+    fn apply_with_unchanged_fields_is_byte_identical() {
+        let input = "owner_name = 'Sonia Marmeladova'\nowner_emails = [\n  \"sonia.marmeladova@example.com\",\n  \"sonia@example.org\",\n]\nnotes_repo_path = \"~/notes\"\n\n[schedule]\ninterval_minutes = 120\n";
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, input).unwrap();
+        let mut f = fields_from(&vaire::config::load_config(&p).unwrap());
+        f.interval_minutes = Some(30);
+        let out = apply_fields(input, &f).unwrap();
+        assert_eq!(out, input.replace("interval_minutes = 120", "interval_minutes = 30"));
+    }
+
+    #[test]
     fn apply_creates_missing_tables() {
         let f = ConfigFields {
             extraction_mode: Some("off".into()),
-            claude_meetings: Some(true),
+            claude_meetings: Some(false),
             google_client_file: Some(PathBuf::from("/tmp/client.json")),
             ..Default::default()
         };
         let out = apply_fields("owner_name = \"Sonia Marmeladova\"\n", &f).unwrap();
+        assert!(!out.contains("[sources]\n"), "{out}");
         let doc: toml_edit::DocumentMut = out.parse().unwrap();
         assert_eq!(doc["extraction"]["mode"].as_str(), Some("off"));
-        assert_eq!(doc["sources"]["claude_meetings"]["enabled"].as_bool(), Some(true));
+        assert_eq!(doc["sources"]["claude_meetings"]["enabled"].as_bool(), Some(false));
         assert_eq!(doc["google"]["client_file"].as_str(), Some("/tmp/client.json"));
     }
 

@@ -1,8 +1,6 @@
 //! The Vairë menu-bar app: a tray icon around the bundled `vaire` CLI.
 
-#[allow(dead_code)]
 pub mod cli;
-#[allow(dead_code)]
 pub mod config_edit;
 
 use tauri::menu::{Menu, MenuItem};
