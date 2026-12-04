@@ -133,8 +133,26 @@ fn check_schedule_at_launch(app: &AppHandle, shared: &Arc<Shared>) {
         .buttons(MessageDialogButtons::YesNo)
         .blocking_show();
     if yes {
-        if commands::install_blocking(app, shared).is_err() {
+        let failure = match commands::install_blocking(app, shared) {
+            Ok(out) if out.ok => None,
+            Ok(out) if out.stderr_line.is_empty() => Some("the program failed".to_string()),
+            Ok(out) => Some(out.stderr_line),
+            Err(e) => Some(
+                format!("{e:#}")
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+        };
+        if let Some(line) = failure {
             eprintln!("vaire-menubar: could not switch the schedule");
+            let _ = app
+                .dialog()
+                .message(format!("Vairë could not switch the schedule: {line}"))
+                .title("Vairë")
+                .kind(MessageDialogKind::Error)
+                .blocking_show();
         }
     } else if prefs::decline_schedule_prompt(&shared.state_dir, &program).is_err() {
         eprintln!("vaire-menubar: could not remember the choice");

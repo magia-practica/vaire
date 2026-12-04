@@ -30,6 +30,11 @@
   type Section = (typeof SECTIONS)[number];
 
   let loaded = $state(false);
+  // Set when the config could not be read: the form is not shown, so Save cannot overwrite it.
+  let loadError = $state("");
+  // The values as loaded; Save sends these with the person's edits on top, so everything the
+  // form does not edit (time zone, display name, Google client file) passes through unchanged.
+  let base: ConfigFields | null = null;
   let status = $state<StatusReport | null>(null);
   let version = $state("");
   let hasYogurt = $state(false);
@@ -40,7 +45,7 @@
   let emails = $state<string[]>([""]);
   let notesPath = $state("");
   let git = $state<GitKind | null>(null);
-  let calendar = $state("eventkit");
+  let calendar = $state("");
   let granola = $state(false);
   let gemini = $state(false);
   let yogurt = $state(false);
@@ -74,11 +79,17 @@
     }
   }
 
-  onMount(() => {
-    (async () => {
+  async function load() {
+    loaded = false;
+    loadError = "";
+    base = null;
+    {
       try {
         const c = await readConfig();
-        if (c) {
+        if (!c) {
+          loadError = "Vairë could not find your config file.";
+        } else {
+          base = c;
           name = c.owner_name ?? "";
           emails = c.owner_emails?.length ? [...c.owner_emails] : [""];
           notesPath = c.notes_repo_path ?? "";
@@ -91,7 +102,7 @@
           interval = c.interval_minutes ?? 60;
         }
       } catch (e) {
-        error = String(e);
+        loadError = String(e);
       }
       await Promise.all([
         refreshStatus(),
@@ -103,7 +114,11 @@
       ]);
       loaded = true;
       scrollToSection();
-    })();
+    }
+  }
+
+  onMount(() => {
+    load();
     window.addEventListener("hashchange", scrollToSection);
     return () => window.removeEventListener("hashchange", scrollToSection);
   });
@@ -131,7 +146,7 @@
   }
 
   const fields = (): ConfigFields => ({
-    ...noFields(),
+    ...(base ?? noFields()),
     owner_name: name.trim(),
     owner_emails: emails.map((e) => e.trim()).filter(Boolean),
     notes_repo_path: notesPath.trim(),
@@ -149,8 +164,9 @@
     saved = false;
     error = "";
     try {
-      await saveConfig(fields());
+      const note = await saveConfig(fields());
       saved = true;
+      notice = { ...notice, interval: note ?? "" };
       await refreshStatus();
     } catch (e) {
       // The config error (or the "Saved, but the schedule was not updated" line) as written.
@@ -204,7 +220,7 @@
     if (!yes) return;
     try {
       const out = await removeSchedule();
-      if (out.ok) autostart = false;
+      autostart = await autostartEnabled().catch(() => autostart);
       notice = { ...notice, remove: out.ok ? "The schedule is removed." : out.stderr_line || "It was not removed." };
       await refreshStatus();
     } catch (e) {
@@ -250,6 +266,14 @@
 
 {#if !loaded}
   <p class="muted">Loading…</p>
+{:else if loadError}
+  <h1>Settings</h1>
+  <p class="fail">{loadError}</p>
+  <p>
+    <button onclick={() => run("config", openConfigFile)}>Open config file</button>
+    <button onclick={load}>Retry</button>
+  </p>
+  {#if notice.config}<p class="fail">{notice.config}</p>{/if}
 {:else}
   <h1>Settings</h1>
 
@@ -354,6 +378,7 @@
       </select>
     </label>
     <label><input type="checkbox" bind:checked={autostart} onchange={toggleAutostart} /> Start Vairë menu at login</label>
+    {#if notice.interval}<p class="muted">{notice.interval}</p>{/if}
     {#if notice.autostart}<p class="fail">{notice.autostart}</p>{/if}
     <p>Last run: {lastRun}</p>
     {#if nextRun}<p>Next run: about {nextRun}</p>{/if}

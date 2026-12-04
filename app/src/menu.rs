@@ -360,6 +360,11 @@ mod tests {
             window_target("x'; alert(1); '", None),
             Err("unknown window")
         );
+        // The ids in SECTIONS are the ones Settings.svelte has `sec-<id>` anchors for.
+        let page = include_str!("../ui/src/windows/Settings.svelte");
+        for id in SECTIONS {
+            assert!(page.contains(&format!("id=\"sec-{id}\"")), "{id}");
+        }
         // Every section the menu can produce opens a real window and section.
         for (_, s) in menu_model(
             Some(&run(

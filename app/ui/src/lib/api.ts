@@ -86,7 +86,8 @@ export const syncNow = () => invoke<"started" | "already_running">("sync_now");
 export const openWindow = (label: WindowLabel, section?: string) =>
   invoke<void>("open_window", { label, section: section ?? null });
 export const readConfig = () => invoke<ConfigFields | null>("read_config");
-export const saveConfig = (fields: ConfigFields) => invoke<void>("save_config", { fields });
+/** Resolves to a short note when the saved interval was not applied to the schedule. */
+export const saveConfig = (fields: ConfigFields) => invoke<string | null>("save_config", { fields });
 export const signIn = (service: Service) => invoke<CliOutput>("sign_in", { service });
 export const installGoogleClient = (path: string) => invoke<CliOutput>("install_google_client", { path });
 /** The key goes straight to `vaire auth anthropic`; never keep it after the call. */

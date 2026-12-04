@@ -330,6 +330,17 @@ provider = "google"
     }
 
     #[test]
+    fn template_config_passes_through_unchanged() {
+        // What Settings does on Save without edits: the loaded fields, applied back.
+        let text = new_config(&minimal_fields("/tmp/n")).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, &text).unwrap();
+        let f = fields_from(&vaire::config::load_config(&p).unwrap());
+        assert_eq!(apply_fields(&text, &f).unwrap(), text);
+    }
+
+    #[test]
     fn apply_creates_missing_tables() {
         let f = ConfigFields {
             extraction_mode: Some("off".into()),

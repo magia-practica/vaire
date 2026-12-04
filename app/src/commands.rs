@@ -17,7 +17,7 @@ use vaire::status::StatusReport;
 
 use crate::cli::{self, CliOutput, SyncStart};
 use crate::config_edit::{self, ConfigFields};
-use crate::menu::{window_target, MenuModel};
+use crate::menu::{schedule_mismatch, window_target, MenuModel};
 use crate::{apply_report, config_path, current_model, prefs, recompute_mismatch, refresh, Shared};
 
 type Sh<'a> = State<'a, Arc<Shared>>;
@@ -136,27 +136,63 @@ pub fn save_fields(path: &Path, fields: &ConfigFields) -> Result<bool> {
     Ok(matches!((old, fields.interval_minutes), (Some(o), Some(n)) if o != n))
 }
 
+/// What changing the schedule interval does to the installed schedule.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IntervalAction {
+    /// The schedule runs this app's copy: rewrite it with the new interval.
+    Reinstall,
+    /// No schedule is installed (it was removed): the interval applies when one is installed.
+    NoSchedule,
+    /// The schedule runs another copy (the person declined to switch): leave it alone.
+    OtherCopy,
+}
+
+pub fn interval_action(installed: Option<&Path>, bundled: &Path) -> IntervalAction {
+    match installed {
+        None => IntervalAction::NoSchedule,
+        Some(p) if schedule_mismatch(Some(p), bundled) => IntervalAction::OtherCopy,
+        Some(_) => IntervalAction::Reinstall,
+    }
+}
+
+/// Saves the config. Returns a short note when the new interval was saved but not applied.
 #[tauri::command]
 pub async fn save_config(
     app: AppHandle,
     shared: Sh<'_>,
     fields: ConfigFields,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let shared = shared.inner().clone();
     blocking(move || {
         let path = config_path().ok_or_else(|| anyhow!("no config location"))?;
         let interval_changed = save_fields(&path, &fields)?;
-        if interval_changed {
-            let out = shared.cli.run_with_config(&["install-schedule"], None)?;
-            recompute_mismatch(&app, &shared);
-            if !out.ok {
-                return Err(anyhow!(
-                    "Saved, but the schedule was not updated: {}",
-                    failure(&out)
-                ));
-            }
+        if !interval_changed {
+            return Ok(None);
         }
-        Ok(())
+        let report = shared
+            .cli
+            .status()
+            .map_err(|_| anyhow!("Saved, but the schedule could not be checked"))?;
+        let installed = report.schedule.as_ref().map(|s| s.program.as_path());
+        match interval_action(installed, &shared.bundled) {
+            IntervalAction::Reinstall => {
+                let out = shared.cli.run_with_config(&["install-schedule"], None)?;
+                recompute_mismatch(&app, &shared);
+                if !out.ok {
+                    return Err(anyhow!(
+                        "Saved, but the schedule was not updated: {}",
+                        failure(&out)
+                    ));
+                }
+                Ok(None)
+            }
+            IntervalAction::NoSchedule => Ok(Some(
+                "Saved. The new interval applies when the schedule is next installed.".into(),
+            )),
+            IntervalAction::OtherCopy => Ok(Some(
+                "Saved. The schedule runs a different copy of the program, so the new interval applies when this app's copy is used.".into(),
+            )),
+        }
     })
     .await
 }
@@ -499,6 +535,20 @@ mod tests {
         assert!(!cfg.sources.granola.enabled && !cfg.sources.gemini.enabled);
         assert!(!cfg.sources.yogurt.enabled && !cfg.sources.claude_meetings.enabled);
         assert_eq!(cfg.schedule.interval_minutes, 60);
+    }
+
+    #[test]
+    fn interval_change_reinstalls_only_this_apps_schedule() {
+        let bundled = Path::new("/nonexistent/Vaire.app/vaire");
+        assert_eq!(interval_action(None, bundled), IntervalAction::NoSchedule);
+        assert_eq!(
+            interval_action(Some(Path::new("/nonexistent/.cargo/bin/vaire")), bundled),
+            IntervalAction::OtherCopy
+        );
+        assert_eq!(
+            interval_action(Some(bundled), bundled),
+            IntervalAction::Reinstall
+        );
     }
 
     #[test]
