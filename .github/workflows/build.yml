@@ -179,6 +179,27 @@ jobs:
           rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
           dirname "$(rustup which --toolchain stable cargo)" >> "$GITHUB_PATH"
 
+      # Tauri's beforeBuildCommand (`npm run build`) builds the UI in app/ui.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - name: Install the UI dependencies
+        run: npm ci --prefix app/ui
+
+      - name: Cache the Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install the Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --locked --version "^2"
+
       # A throwaway keychain, deleted (and the runner user's keychain search
       # list put back) at the end of the job, so the certificate never stays
       # on the self-hosted Mac.
@@ -226,15 +247,19 @@ jobs:
           fi
           echo "VAIRE_SIGN_ID=$id" >> "$GITHUB_ENV"
 
-      - name: Build Vaire.app (Apple silicon + Intel)
-        env:
-          VAIRE_UNIVERSAL: "1"
+      - name: Build Vaire.app (menu-bar app and CLI, Apple silicon + Intel)
         run: scripts/build-macos-app.sh
 
       - name: Smoke test both architectures
         run: |
           set -euo pipefail
-          bin=target/Vaire.app/Contents/MacOS/vaire
+          app=target/Vaire.app/Contents/MacOS
+          bin="$app/vaire"
+          [ -x "$app/vaire-menubar" ] || { echo "::error::$app/vaire-menubar is missing"; exit 1; }
+          for f in vaire vaire-menubar; do
+            archs="$(lipo -archs "$app/$f")"
+            case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "::error::$f is not universal ($archs)"; exit 1 ;; esac
+          done
           want="vaire $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "$(arch -arm64 "$bin" --version)" = "$want" ]
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
