@@ -5152,6 +5152,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tempfile",
  "toml_edit",
  "vaire",
 ]
