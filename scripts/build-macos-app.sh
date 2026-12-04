@@ -27,6 +27,14 @@ app="$root/target/Vaire.app"
 triple=universal-apple-darwin
 identifier=com.ignotietquasiocculti.vaire
 
+# The bundle's version always comes from the root Cargo.toml, which release-please bumps.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+app_version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
+if [ -z "$version" ] || [ "$version" != "$app_version" ]; then
+  echo "version drift: Cargo.toml is '$version', app/Cargo.toml is '$app_version'" >&2
+  exit 1
+fi
+
 # Use rustup's own cargo and rustc, even if a Homebrew Rust is earlier on PATH, so the
 # targets added below are the ones the build sees.
 PATH="$(dirname "$(rustup which cargo)"):$PATH"
@@ -46,7 +54,7 @@ scripts/stage-sidecar.sh "$triple"
   env -u APPLE_SIGNING_IDENTITY -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD \
       -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u APPLE_API_ISSUER \
       -u APPLE_API_KEY -u APPLE_API_KEY_PATH \
-    cargo tauri build --target "$triple" --bundles app
+    cargo tauri build --target "$triple" --bundles app --config "{\"version\":\"$version\"}"
 )
 
 built="$root/target/$triple/release/bundle/macos/Vaire.app"
