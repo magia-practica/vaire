@@ -1,0 +1,200 @@
+//! The tray menu's content: a pure model built from the status files, so it can be tested
+//! without a display. Only counts, times and condition texts appear; never titles or content.
+
+use chrono::{DateTime, Datelike, Duration, FixedOffset};
+use vaire::notify::Condition;
+use vaire::status::LastRun;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Normal,
+    Syncing,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuModel {
+    pub icon: Icon,
+    pub status_line: String,
+    /// Condition text and the Settings section that can fix it.
+    pub condition_lines: Vec<(String, &'static str)>,
+    pub sync_enabled: bool,
+    pub sync_label: String,
+}
+
+pub const MISMATCH_TEXT: &str = "Vairë is syncing with a different copy of the program";
+pub const ALREADY_SYNCING: &str = "Already syncing";
+
+pub fn menu_model(
+    last: Option<&LastRun>,
+    running: Option<DateTime<FixedOffset>>,
+    schedule_mismatch: bool,
+    now: DateTime<FixedOffset>,
+) -> MenuModel {
+    let mut condition_lines: Vec<(String, &'static str)> = last
+        .map(|l| l.conditions.iter().filter_map(|k| Condition::from_key(k)).map(|c| (c.menu_text().to_string(), section(c))).collect())
+        .unwrap_or_default();
+    if schedule_mismatch {
+        condition_lines.push((MISMATCH_TEXT.to_string(), "schedule"));
+    }
+    let syncing = running.is_some();
+    let status_line = if syncing {
+        "Syncing…".to_string()
+    } else {
+        match last {
+            None => "Not synced yet".to_string(),
+            Some(l) => format!("Last sync {} · {} updated", when(l.finished_at, now), l.written + l.moved),
+        }
+    };
+    let icon = if syncing {
+        Icon::Syncing
+    } else if !condition_lines.is_empty() {
+        Icon::Warning
+    } else {
+        Icon::Normal
+    };
+    MenuModel {
+        icon,
+        status_line,
+        condition_lines,
+        sync_enabled: !syncing,
+        sync_label: if syncing { "Syncing…" } else { "Sync now" }.to_string(),
+    }
+}
+
+/// The Settings section that can fix a condition.
+fn section(c: Condition) -> &'static str {
+    match c {
+        Condition::GranolaAuth => "sources",
+        Condition::GoogleAuth => "google",
+        Condition::ExtractionSpawn | Condition::ExtractionKey => "actions",
+        Condition::GitBusy | Condition::GitPull | Condition::GitPush => "notes",
+        Condition::SyncFailed => "checks",
+    }
+}
+
+/// `10:03` today, `Mon 10:03` within a week, else `3 Dec`, in the offset of `now`.
+fn when(t: DateTime<FixedOffset>, now: DateTime<FixedOffset>) -> String {
+    let t = t.with_timezone(now.offset());
+    if t.date_naive() == now.date_naive() {
+        t.format("%H:%M").to_string()
+    } else if t <= now && now - t < Duration::days(7) {
+        t.format("%a %H:%M").to_string()
+    } else {
+        format!("{} {}", t.day(), t.format("%b"))
+    }
+}
+
+/// While a run that Sync now did not start is going, the status line says so.
+pub fn with_already_syncing(mut model: MenuModel) -> MenuModel {
+    model.status_line = ALREADY_SYNCING.to_string();
+    model
+}
+
+/// True when the installed schedule runs a different program than this app's bundled one.
+pub fn schedule_mismatch(installed: Option<&vaire::schedule::InstalledSchedule>, bundled: &std::path::Path) -> bool {
+    installed.is_some_and(|s| s.program != bundled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaire::status::Outcome;
+
+    fn at(s: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    fn run(finished: &str, written: usize, moved: usize, conditions: &[&str]) -> LastRun {
+        LastRun {
+            started_at: at(finished),
+            finished_at: at(finished),
+            outcome: Outcome::Ok,
+            written,
+            moved,
+            unchanged: 0,
+            skipped_final: 0,
+            skipped_live_edit: 0,
+            errors: 0,
+            warnings: 0,
+            per_source: Default::default(),
+            conditions: conditions.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    // 2026-12-04 is a Friday.
+    const NOW: &str = "2026-12-04T12:00:00-08:00";
+
+    #[test]
+    fn not_synced_yet() {
+        let m = menu_model(None, None, false, at(NOW));
+        assert_eq!(m.status_line, "Not synced yet");
+        assert_eq!(m.icon, Icon::Normal);
+        assert!(m.sync_enabled);
+        assert_eq!(m.sync_label, "Sync now");
+        assert!(m.condition_lines.is_empty());
+    }
+
+    #[test]
+    fn last_sync_line_formats() {
+        let now = at(NOW);
+        // Today, finished in another offset: shown in now's offset (18:03Z = 10:03 -08:00).
+        let m = menu_model(Some(&run("2026-12-04T18:03:00+00:00", 30, 4, &[])), None, false, now);
+        assert_eq!(m.status_line, "Last sync 10:03 · 34 updated");
+        // This week.
+        let m = menu_model(Some(&run("2026-12-01T10:03:00-08:00", 1, 0, &[])), None, false, now);
+        assert_eq!(m.status_line, "Last sync Tue 10:03 · 1 updated");
+        // Older.
+        let m = menu_model(Some(&run("2026-11-03T10:03:00-08:00", 0, 0, &[])), None, false, now);
+        assert_eq!(m.status_line, "Last sync 3 Nov · 0 updated");
+    }
+
+    #[test]
+    fn running_disables_sync() {
+        let m = menu_model(Some(&run("2026-12-04T09:00:00-08:00", 1, 0, &[])), Some(at(NOW)), false, at(NOW));
+        assert_eq!(m.status_line, "Syncing…");
+        assert_eq!(m.sync_label, "Syncing…");
+        assert!(!m.sync_enabled);
+        assert_eq!(m.icon, Icon::Syncing);
+    }
+
+    #[test]
+    fn conditions_map_to_sections() {
+        let keys = ["granola_auth", "google_auth", "extraction_key", "git_pull", "sync_failed", "bogus"];
+        let m = menu_model(Some(&run("2026-12-04T09:00:00-08:00", 0, 0, &keys)), None, false, at(NOW));
+        let sections: Vec<&str> = m.condition_lines.iter().map(|(_, s)| *s).collect();
+        assert_eq!(sections, ["sources", "google", "actions", "notes", "checks"]);
+        assert_eq!(m.condition_lines[0].0, Condition::GranolaAuth.menu_text());
+        assert_eq!(m.icon, Icon::Warning);
+    }
+
+    #[test]
+    fn mismatch_adds_warning_and_icon() {
+        let m = menu_model(None, None, true, at(NOW));
+        assert_eq!(m.condition_lines, vec![(MISMATCH_TEXT.to_string(), "schedule")]);
+        assert_eq!(m.icon, Icon::Warning);
+    }
+
+    #[test]
+    fn sync_now_while_running_reports_already_syncing() {
+        use crate::cli::{Cli, SyncStart};
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now().fixed_offset();
+        let _guard = vaire::status::mark_running(dir.path(), now).unwrap();
+        let cli = Cli::new_with_state_dir(std::path::PathBuf::from("/nonexistent/vaire"), dir.path().to_path_buf());
+        assert_eq!(cli.sync_now().unwrap(), SyncStart::AlreadyRunning);
+        let running = vaire::status::running_since(dir.path(), now);
+        let m = with_already_syncing(menu_model(None, running, false, now));
+        assert_eq!(m.status_line, ALREADY_SYNCING);
+        assert!(!m.sync_enabled);
+    }
+
+    #[test]
+    fn mismatch_compares_programs() {
+        use vaire::schedule::InstalledSchedule;
+        let s = InstalledSchedule { program: "/a/vaire".into(), interval_minutes: Some(60) };
+        assert!(!schedule_mismatch(Some(&s), std::path::Path::new("/a/vaire")));
+        assert!(schedule_mismatch(Some(&s), std::path::Path::new("/b/vaire")));
+        assert!(!schedule_mismatch(None, std::path::Path::new("/b/vaire")));
+    }
+}
