@@ -18,7 +18,7 @@
 - The GUI never reads or writes the credential store (keychain). Only the `vaire` program does.
 - Sources are read-only.
 - The sidecar lands at `Vaire.app/Contents/MacOS/vaire` on macOS, beside `vaire-menubar.exe` in `%ProgramFiles%\Vaire\` on Windows, `/usr/bin/vaire` and `/usr/bin/vaire-menubar` from the `.deb`. The GUI binary is named `vaire-menubar` everywhere.
-- The macOS bundle ID stays `com.ignotietquasiocculti.vaire`. The sidecar keeps the code-signing identifier `com.ignotietquasiocculti.vaire` and today's Developer ID team. The GUI gets `com.ignotietquasiocculti.vaire.menubar` (exact layout per Task 7's result).
+- The macOS bundle ID stays `com.ignotietquasiocculti.vaire`. The sidecar keeps the code-signing identifier `com.ignotietquasiocculti.vaire` and today's Developer ID team. Task 7 settled on one identifier: the bundle, and so the GUI, is `com.ignotietquasiocculti.vaire` as well (see `docs/superpowers/notes/2026-12-04-macos-layout.md`).
 - Schedule label `com.ignotietquasiocculti.vaire`, legacy label `io.github.codefriar.vaire` (auto-removed), keychain service `vaire`: unchanged.
 - `[schedule] interval_minutes`: default 60; allowed 15, 30, 60, 120, 240; anything else is a config error.
 - One version for the root crate and `app/`, bumped by release-please. `app/tauri.conf.json` has no `version` key (Tauri then takes the app crate's).
