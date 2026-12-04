@@ -244,6 +244,19 @@ fn request_access(store: &objc2_event_kit::EKEventStore) -> anyhow::Result<()> {
     }
 }
 
+/// `vaire auth calendar`: asks for full calendar access with a fresh event store. Returns whether it
+/// was granted. Touches neither the keychain nor the config.
+#[cfg(target_os = "macos")]
+pub fn request_access_blocking() -> anyhow::Result<bool> {
+    // SAFETY: plain Objective-C allocation and init of an object we own.
+    let store = unsafe { objc2_event_kit::EKEventStore::new() };
+    match request_access(&store) {
+        Ok(()) => Ok(true),
+        Err(e) if e.to_string().starts_with("calendar access denied") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Why the store could not be queried. Content-free by construction.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]

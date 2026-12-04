@@ -4,7 +4,8 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   vaire sync [--backfill-batches N] [--config PATH]
   vaire auth granola
-  vaire auth google [--config PATH]
+  vaire auth google [--config PATH] [--client-file PATH]
+  vaire auth calendar
   vaire auth anthropic
   vaire auth anthropic --remove
   vaire doctor [--json] [--config PATH]
@@ -29,8 +30,9 @@ async fn main() -> ExitCode {
         ["auth", "granola"] => auth_granola().await,
         ["auth", "anthropic"] => auth_anthropic(false),
         ["auth", "anthropic", "--remove"] => auth_anthropic(true),
-        ["auth", "google", rest @ ..] => match config_flag(rest) {
-            Some(config) => auth_google(config).await,
+        ["auth", "calendar"] => return auth_calendar(),
+        ["auth", "google", rest @ ..] => match google_flags(rest) {
+            Some((config, client_file)) => auth_google(config, client_file).await,
             None => return usage(),
         },
         ["install-schedule", rest @ ..] => match install_schedule_flags(rest) {
@@ -60,13 +62,18 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Parses `[--config PATH]`. `Some(None)` is no flag, `None` is bad arguments.
-fn config_flag(args: &[&str]) -> Option<Option<PathBuf>> {
-    match args {
-        [] => Some(None),
-        ["--config", p] => Some(Some(PathBuf::from(p))),
-        _ => None,
+/// Parses `[--config PATH] [--client-file PATH]` in any order.
+fn google_flags(args: &[&str]) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+    let (mut config, mut client_file) = (None, None);
+    let mut it = args.iter();
+    while let Some(&a) = it.next() {
+        match a {
+            "--config" if config.is_none() => config = Some(PathBuf::from(it.next()?)),
+            "--client-file" if client_file.is_none() => client_file = Some(PathBuf::from(it.next()?)),
+            _ => return None,
+        }
     }
+    Some((config, client_file))
 }
 
 /// Parses `[--config PATH] [--uninstall]` in any order.
@@ -284,7 +291,29 @@ async fn auth_granola() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn auth_google(config: Option<PathBuf>) -> anyhow::Result<()> {
+/// Asks for calendar access on macOS (the program that reads the calendar on schedule is the one
+/// that asks). Touches neither the keychain nor the config.
+fn auth_calendar() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        match vaire::calendar::eventkit::request_access_blocking() {
+            Ok(true) => println!("Calendar: access granted"),
+            Ok(false) => {
+                println!("Calendar: access denied — allow Vairë in System Settings → Privacy & Security → Calendars");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    println!("Calendar: no permission needed on this system");
+    ExitCode::SUCCESS
+}
+
+async fn auth_google(config: Option<PathBuf>, client_file: Option<PathBuf>) -> anyhow::Result<()> {
     // The config is optional here: with none, the default client file location is used.
     let from_config = match config.or_else(vaire::config::default_config_path) {
         Some(p) if p.exists() => vaire::config::load_config(&p)?.google.client_file,
@@ -293,6 +322,9 @@ async fn auth_google(config: Option<PathBuf>) -> anyhow::Result<()> {
     let file = from_config
         .or_else(vaire::auth::google::default_client_file)
         .ok_or_else(|| anyhow::anyhow!("no Google client file location; set google.client_file in the config"))?;
+    if let Some(src) = client_file {
+        vaire::auth::google::install_client_file(&src, &file)?;
+    }
     vaire::auth::google::sign_in(&file).await?;
     println!("Google: signed in");
     Ok(())

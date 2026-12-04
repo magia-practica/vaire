@@ -37,6 +37,35 @@ impl Condition {
         }
     }
 
+    pub fn from_key(key: &str) -> Option<Condition> {
+        [
+            Condition::GranolaAuth,
+            Condition::GoogleAuth,
+            Condition::GitBusy,
+            Condition::GitPull,
+            Condition::GitPush,
+            Condition::ExtractionSpawn,
+            Condition::ExtractionKey,
+            Condition::SyncFailed,
+        ]
+        .into_iter()
+        .find(|c| c.key() == key)
+    }
+
+    /// The same conditions worded for the menu: no terminal commands.
+    pub fn menu_text(self) -> &'static str {
+        match self {
+            Condition::GranolaAuth => "Granola needs signing in again",
+            Condition::GoogleAuth => "Google needs signing in again",
+            Condition::GitBusy => "The notes folder's git repository was busy",
+            Condition::GitPull => "Pulling the notes repository failed",
+            Condition::GitPush => "Notes were not committed or pushed",
+            Condition::ExtractionSpawn => "Action items skipped: the extraction command could not start",
+            Condition::ExtractionKey => "Action items skipped: the Anthropic API key is missing or was rejected",
+            Condition::SyncFailed => "The last sync failed",
+        }
+    }
+
     pub fn text(self) -> &'static str {
         match self {
             Condition::GranolaAuth => "Granola needs reconnecting: run `vaire auth granola`",
@@ -163,6 +192,34 @@ mod tests {
 
     fn t(s: &str) -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    const ALL: [Condition; 8] = [
+        Condition::GranolaAuth,
+        Condition::GoogleAuth,
+        Condition::GitBusy,
+        Condition::GitPull,
+        Condition::GitPush,
+        Condition::ExtractionSpawn,
+        Condition::ExtractionKey,
+        Condition::SyncFailed,
+    ];
+
+    #[test]
+    fn menu_text_has_no_commands() {
+        for c in ALL {
+            let t = c.menu_text();
+            assert!(!t.is_empty());
+            assert!(!t.contains('`') && !t.contains("vaire "), "{t}");
+        }
+    }
+
+    #[test]
+    fn from_key_roundtrips_every_condition() {
+        for c in ALL {
+            assert_eq!(Condition::from_key(c.key()), Some(c));
+        }
+        assert_eq!(Condition::from_key("nope"), None);
     }
 
     #[test]
