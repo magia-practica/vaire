@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 pub const LABEL: &str = "com.ignotietquasiocculti.vaire";
 /// The label (and plist name) used before the bundle ID changed; an upgrade removes this job.
@@ -392,11 +393,7 @@ fn install_macos(plan: Option<Plan>) -> Result<()> {
 }
 
 fn install_linux(plan: Option<Plan>) -> Result<()> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
-    let dir = config.join("systemd/user");
+    let dir = systemd_user_dir()?;
     let (service, timer) = (dir.join("vaire.service"), dir.join("vaire.timer"));
     let Some(plan) = plan else {
         let _ = status("systemctl", &["--user", "disable", "--now", "vaire.timer"]);
@@ -445,6 +442,170 @@ fn install_windows(plan: Option<Plan>) -> Result<()> {
     require("schtasks", &args, "schtasks /Create")?;
     println!("installed the vaire scheduled task ({}; could not set start-when-available)", interval_phrase(plan.cfg.schedule.interval_minutes));
     Ok(())
+}
+
+/// What the installed job runs and how often, as read back from the files or task the
+/// installer wrote. `interval_minutes` is None when the job has no recognisable interval
+/// (a plist from before intervals were configurable, or a hand-edited timer).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InstalledSchedule {
+    pub program: PathBuf,
+    pub interval_minutes: Option<u32>,
+}
+
+/// Every element that directly holds text, as (name, text) in document order. None when the
+/// XML is malformed. Only used on files we generated, so this is not a general XML reader.
+fn xml_text_elements(xml: &str) -> Option<Vec<(String, String)>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let (mut out, mut cur): (Vec<(String, String)>, Option<(String, String)>) = (Vec::new(), None);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => cur = Some((e.local_name().as_ref().to_string(), String::new())),
+            Event::Text(t) => {
+                if let Some((_, s)) = cur.as_mut() {
+                    s.push_str(&t);
+                }
+            }
+            Event::GeneralRef(r) => {
+                if let Some((_, s)) = cur.as_mut() {
+                    if let Some(c) = r.resolve_char_ref().ok()? {
+                        s.push(c);
+                    } else {
+                        s.push_str(match &*r {
+                            "amp" => "&",
+                            "lt" => "<",
+                            "gt" => ">",
+                            "quot" => "\"",
+                            "apos" => "'",
+                            _ => return None,
+                        });
+                    }
+                }
+            }
+            Event::End(_) => out.extend(cur.take()),
+            Event::Eof => return Some(out),
+            _ => {}
+        }
+    }
+}
+
+/// The text of the first `name` element after the `<key>` called `key`.
+fn plist_value_after<'a>(items: &'a [(String, String)], key: &str, name: &str) -> Option<&'a str> {
+    let at = items.iter().position(|(n, t)| n == "key" && t == key)?;
+    items[at + 1..].iter().find(|(n, _)| n == name).map(|(_, t)| t.as_str())
+}
+
+/// The program and interval of an installed launchd plist: the first `ProgramArguments`
+/// string and `StartInterval` / 60.
+pub fn parse_launchd(xml: &str) -> Option<InstalledSchedule> {
+    let items = xml_text_elements(xml)?;
+    let program = plist_value_after(&items, "ProgramArguments", "string")?;
+    let interval_minutes = plist_value_after(&items, "StartInterval", "integer").and_then(|s| s.trim().parse::<u32>().ok()).map(|secs| secs / 60);
+    Some(InstalledSchedule { program: PathBuf::from(program), interval_minutes })
+}
+
+/// The first word of an `ExecStart` value, undoing `systemd_quote` (and the `%%` escape).
+fn systemd_first_word(value: &str) -> Option<String> {
+    let value = value.trim_start();
+    let mut chars = value.chars().peekable();
+    let mut word = String::new();
+    if chars.peek() == Some(&'"') {
+        chars.next();
+        loop {
+            match chars.next()? {
+                '"' => return Some(word),
+                '\\' => word.push(chars.next()?),
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    word.push('%');
+                }
+                c => word.push(c),
+            }
+        }
+    }
+    for c in chars {
+        if c.is_whitespace() {
+            break;
+        }
+        word.push(c);
+    }
+    Some(word).filter(|w| !w.is_empty())
+}
+
+/// The reverse of the `OnCalendar` map in `systemd_units`.
+fn interval_from_on_calendar(value: &str) -> Option<u32> {
+    match value.trim() {
+        "*:0/15" => Some(15),
+        "*:0/30" => Some(30),
+        "hourly" => Some(60),
+        "0/2:00" => Some(120),
+        "0/4:00" => Some(240),
+        _ => None,
+    }
+}
+
+/// The program from the service unit's `ExecStart` and the interval from the timer's `OnCalendar`.
+pub fn parse_systemd(service: &str, timer: &str) -> Option<InstalledSchedule> {
+    let exec = service.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let program = PathBuf::from(systemd_first_word(exec)?);
+    let interval_minutes = timer.lines().find_map(|l| l.strip_prefix("OnCalendar=")).and_then(interval_from_on_calendar);
+    Some(InstalledSchedule { program, interval_minutes })
+}
+
+/// The program from `<Command>` and the interval from the trigger's `<Interval>` (PT15M, PT4H).
+pub fn parse_schtasks_xml(xml: &str) -> Option<InstalledSchedule> {
+    let items = xml_text_elements(xml)?;
+    let text = |name: &str| items.iter().find(|(n, _)| n == name).map(|(_, t)| t.trim());
+    let program = PathBuf::from(text("Command").filter(|c| !c.is_empty())?);
+    let interval_minutes = text("Interval").and_then(|iso| {
+        let n = |suffix: char| iso.strip_prefix("PT")?.strip_suffix(suffix)?.parse::<u32>().ok();
+        n('M').or_else(|| n('H').map(|h| h * 60))
+    });
+    Some(InstalledSchedule { program, interval_minutes })
+}
+
+/// Text from a command's stdout: `schtasks /Query /XML` emits UTF-16 with a byte order mark.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], from: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| from([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// The schedule installed on this machine, or None when there is none or it cannot be read.
+/// Never fails loudly: a missing file, an absent task and an unreadable one all mean None.
+pub fn installed() -> Option<InstalledSchedule> {
+    if cfg!(target_os = "macos") {
+        parse_launchd(&std::fs::read_to_string(plist_path()?).ok()?)
+    } else if cfg!(target_os = "windows") {
+        let out = Command::new("schtasks").args(["/Query", "/TN", TASK_NAME, "/XML"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_schtasks_xml(&decode_text(&out.stdout))
+    } else {
+        let dir = systemd_user_dir().ok()?;
+        let service = std::fs::read_to_string(dir.join("vaire.service")).ok()?;
+        // A missing timer still shows the program; the interval is then unknown.
+        let timer = std::fs::read_to_string(dir.join("vaire.timer")).unwrap_or_default();
+        parse_systemd(&service, &timer)
+    }
+}
+
+/// `$XDG_CONFIG_HOME/systemd/user`, else `~/.config/systemd/user`.
+fn systemd_user_dir() -> Result<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
+    Ok(config.join("systemd/user"))
 }
 
 #[cfg(test)]
@@ -812,5 +973,81 @@ mod tests {
     fn explicit_config_is_made_absolute() {
         let abs = absolute_config(Path::new("rel/c.toml")).unwrap();
         assert!(abs.is_absolute() && abs.ends_with("rel/c.toml"));
+    }
+
+    // ---- reading the installed schedule back
+
+    #[test]
+    fn parse_launchd_round_trips_the_generator() {
+        let exe = Path::new("/Users/sonia/My Apps & Tools/vaire");
+        for m in [15, 240] {
+            let xml = launchd_plist(exe, Path::new("/l"), "/p", Some(Path::new("/Users/sonia/c&d.toml")), m);
+            assert_eq!(parse_launchd(&xml), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: Some(m) }), "{m}");
+        }
+    }
+
+    #[test]
+    fn parse_launchd_legacy_plist_has_no_interval() {
+        let xml = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", None, 60)
+            .replace("    <key>StartInterval</key>\n    <integer>3600</integer>\n", "");
+        assert!(!xml.contains("StartInterval"));
+        assert_eq!(parse_launchd(&xml), Some(InstalledSchedule { program: PathBuf::from("/A/vaire"), interval_minutes: None }));
+    }
+
+    #[test]
+    fn parse_systemd_round_trips_the_generator() {
+        let exe = Path::new("/Users/sonia/My Apps & Tools/vaire");
+        for m in [15, 30, 60, 120, 240] {
+            let (service, timer) = systemd_units(exe, None, Some(Path::new("/home/s/c.toml")), m);
+            assert_eq!(parse_systemd(&service, &timer), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: Some(m) }), "{m}");
+        }
+        // Quotes, backslashes and percent signs survive the unquoting.
+        let odd = Path::new("/home/k/my \"bin\"/50% \\ vaire");
+        let (service, timer) = systemd_units(odd, None, None, 60);
+        assert_eq!(parse_systemd(&service, &timer).unwrap().program, odd);
+        // An OnCalendar we did not write: program known, interval unknown.
+        let (service, _) = systemd_units(exe, None, None, 60);
+        let timer = "[Timer]\nOnCalendar=*-*-* 03:00:00\n";
+        assert_eq!(parse_systemd(&service, timer), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: None }));
+    }
+
+    #[test]
+    fn parse_schtasks_round_trips_the_generator() {
+        let exe = Path::new(r"C:\Program Files\Vaire & Co\vaire.exe");
+        for m in [15, 240] {
+            let xml = schtasks_xml(exe, Some(Path::new(r"C:\Users\K K\c.toml")), m);
+            assert_eq!(parse_schtasks_xml(&xml), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: Some(m) }), "{m}");
+        }
+        for (m, iso) in [(30, "PT30M"), (60, "PT1H"), (120, "PT2H")] {
+            assert_eq!(parse_schtasks_xml(&schtasks_xml(exe, None, m)).unwrap().interval_minutes, Some(m), "{iso}");
+        }
+    }
+
+    #[test]
+    fn parsers_return_none_for_garbage() {
+        assert_eq!(parse_launchd("not xml at all"), None);
+        assert_eq!(parse_launchd("<plist><dict></dict></plist>"), None);
+        assert_eq!(parse_systemd("garbage", "garbage"), None);
+        assert_eq!(parse_schtasks_xml("garbage"), None);
+        assert_eq!(parse_schtasks_xml("<Task></Task>"), None);
+    }
+
+    #[test]
+    fn schtasks_output_is_decoded_from_utf16_or_utf8() {
+        let text = "<Command>C:\\Vairë\\vaire.exe</Command>";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode_text(&le), text);
+        assert_eq!(decode_text(&be), text);
+        assert_eq!(decode_text(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn installed_serializes_and_deserializes() {
+        let s = InstalledSchedule { program: PathBuf::from("/v"), interval_minutes: Some(30) };
+        let back: InstalledSchedule = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 }
