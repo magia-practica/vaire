@@ -20,5 +20,6 @@ pub mod schedule;
 pub mod sources;
 pub mod spike;
 pub mod state;
+pub mod status;
 pub mod sync;
 pub mod writer;

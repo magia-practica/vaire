@@ -587,6 +587,27 @@ async fn held_lock_exits_quietly() {
     assert!(md_files(&h.root.join("meetings")).is_empty());
 }
 
+#[tokio::test]
+async fn running_marker_is_written_only_by_the_lock_holder() {
+    let h = harness("2026-11-01", 20, 6);
+    std::fs::create_dir_all(&h.state_dir).unwrap();
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(h.state_dir.join("vaire.lock")).unwrap();
+    let mut lock = fd_lock::RwLock::new(f);
+    let _held = lock.try_write().unwrap();
+
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert!(rep.another_run_active);
+    assert!(!h.state_dir.join(vaire::status::RUNNING_FILE).exists());
+}
+
+#[tokio::test]
+async fn running_marker_is_removed_when_the_run_ends() {
+    let h = harness("2026-11-01", 20, 6);
+    let rep = sync(&h, two_source_run("n"), now(), 0).await;
+    assert!(!rep.another_run_active);
+    assert!(!h.state_dir.join(vaire::status::RUNNING_FILE).exists());
+}
+
 fn backfill_meetings() -> Run {
     let mk = |id: &str, start: &str| ok(cand(Granola, id, &format!("Backfill {id}"), start), &format!("notes {id}"));
     Run::new(vec![]).source(

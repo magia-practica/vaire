@@ -102,6 +102,7 @@ async fn sync(args: &[&str]) -> ExitCode {
         }
     }
     let _log_guard = vaire::logging::init();
+    let started = chrono::Local::now().fixed_offset();
     let run = async {
         let path = resolve_config(config)?;
         let cfg = vaire::config::load_config(&path)?;
@@ -115,6 +116,7 @@ async fn sync(args: &[&str]) -> ExitCode {
     match run.await {
         Ok(report) => {
             log_report(&report);
+            write_status(&state_dir, &vaire::status::from_report(&report, started, chrono::Local::now().fixed_offset()));
             notify(&vaire::notify::conditions_in_report(&report), &state_dir, now);
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
             ExitCode::SUCCESS
@@ -122,10 +124,18 @@ async fn sync(args: &[&str]) -> ExitCode {
         Err(e) => {
             let text = format!("{e:#}");
             tracing::error!(error = %text, "sync failed");
+            write_status(&state_dir, &vaire::status::from_fatal(&text, started, chrono::Local::now().fixed_offset()));
             notify(&vaire::notify::fatal_conditions(&text), &state_dir, now);
             eprintln!("error: {text}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// A write failure is logged and does not change the exit code.
+fn write_status(state_dir: &std::path::Path, run: &vaire::status::LastRun) {
+    if let Err(e) = vaire::status::write_last_run(state_dir, run) {
+        tracing::warn!(error = %format!("{e:#}"), "could not write last-run.json");
     }
 }
 
