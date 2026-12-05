@@ -129,7 +129,7 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-tauri
             ~/.cargo/bin/cargo-tauri.exe
-          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Install the Tauri CLI
         if: matrix.gui && steps.tauri-cli-cache.outputs.cache-hit != 'true'
@@ -298,7 +298,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-tauri
-          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Install the Tauri CLI
         if: steps.tauri-cli-cache.outputs.cache-hit != 'true'

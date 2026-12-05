@@ -199,5 +199,17 @@ jobs:
       - name: Build the UI
         run: npm --prefix app/ui run build
 
+      # tauri_build::build() needs the sidecar (bundle.externalBin) at
+      # app/binaries/vaire-<host triple>[.exe]; that directory is gitignored.
+      - name: Stage the sidecar
+        run: |
+          set -euo pipefail
+          cargo build -p vaire --locked
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          exe=""
+          case "$triple" in *windows*) exe=".exe" ;; esac
+          target_dir="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)"
+          scripts/stage-sidecar.sh "$triple" "$target_dir/debug/vaire$exe"
+
       - name: Test
         run: cargo test -p vaire-menubar --locked
