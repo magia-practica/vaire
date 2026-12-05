@@ -10,6 +10,7 @@
     if (!d.notesPath.trim()) return;
     try {
       d.gitKind = (await gitKind(d.notesPath.trim())) as GitKind;
+      error = "";
     } catch (e) {
       error = String(e);
     }

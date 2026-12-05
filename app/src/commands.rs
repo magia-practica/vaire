@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
 use vaire::doctor::Check;
 use vaire::status::StatusReport;
@@ -177,44 +177,71 @@ pub fn interval_action(installed: Option<&Path>, bundled: &Path) -> IntervalActi
     }
 }
 
-/// Saves the config. Returns a short note when the new interval was saved but not applied.
+/// What saving did beyond writing the file.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct SaveOutcome {
+    /// Set when the new interval was saved but not applied to the schedule.
+    pub note: Option<String>,
+    /// The schedule was rewritten with the new interval (so setup need not install it again).
+    pub schedule_installed: bool,
+}
+
+/// The outcome for what was done to the schedule: `None` when the interval did not change;
+/// `Reinstall` only once the reinstall succeeded.
+pub fn save_outcome(action: Option<IntervalAction>) -> SaveOutcome {
+    let note = |s: &str| SaveOutcome {
+        note: Some(s.to_string()),
+        schedule_installed: false,
+    };
+    match action {
+        None => SaveOutcome {
+            note: None,
+            schedule_installed: false,
+        },
+        Some(IntervalAction::Reinstall) => SaveOutcome {
+            note: None,
+            schedule_installed: true,
+        },
+        Some(IntervalAction::NoSchedule) => {
+            note("Saved. The new interval applies when you turn on syncing.")
+        }
+        Some(IntervalAction::OtherCopy) => note(
+            "Saved. The schedule runs another copy of the program, so the new interval applies when you use this app's copy.",
+        ),
+    }
+}
+
+/// Saves the config, reinstalling this app's schedule when the interval changed.
 #[tauri::command]
 pub async fn save_config(
     app: AppHandle,
     shared: Sh<'_>,
     fields: ConfigFields,
-) -> Result<Option<String>, String> {
+) -> Result<SaveOutcome, String> {
     let shared = shared.inner().clone();
     blocking(move || {
         let path = config_path().ok_or_else(|| anyhow!("no config location"))?;
         let interval_changed = save_fields(&path, &fields)?;
         if !interval_changed {
-            return Ok(None);
+            return Ok(save_outcome(None));
         }
         let report = shared
             .cli
             .status()
             .map_err(|_| anyhow!("Saved, but the schedule could not be checked"))?;
         let installed = report.schedule.as_ref().map(|s| s.program.as_path());
-        match interval_action(installed, &shared.bundled) {
-            IntervalAction::Reinstall => {
-                let out = shared.cli.run_with_config(&["install-schedule"], None)?;
-                recompute_schedule(&app, &shared);
-                if !out.ok {
-                    return Err(anyhow!(
-                        "Saved, but the schedule was not updated: {}",
-                        failure(&out)
-                    ));
-                }
-                Ok(None)
+        let action = interval_action(installed, &shared.bundled);
+        if action == IntervalAction::Reinstall {
+            let out = shared.cli.run_with_config(&["install-schedule"], None)?;
+            recompute_schedule(&app, &shared);
+            if !out.ok {
+                return Err(anyhow!(
+                    "Saved, but the schedule was not updated: {}",
+                    failure(&out)
+                ));
             }
-            IntervalAction::NoSchedule => Ok(Some(
-                "Saved. The new interval applies when you turn on syncing.".into(),
-            )),
-            IntervalAction::OtherCopy => Ok(Some(
-                "Saved. The schedule runs another copy of the program, so the new interval applies when you use this app's copy.".into(),
-            )),
         }
+        Ok(save_outcome(Some(action)))
     })
     .await
 }
@@ -254,26 +281,45 @@ pub async fn write_new_config(shared: Sh<'_>, fields: ConfigFields) -> Result<()
     .await
 }
 
+/// The event that carries a sign-in link to the windows, in case the browser did not open.
+pub const SIGN_IN_URL_EVENT: &str = "sign-in-url";
+
+/// Sends the windows the sign-in link `vaire auth` printed (only that line, never other output).
+fn send_url(app: &AppHandle) -> impl FnMut(&str) + '_ {
+    move |url| {
+        let _ = app.emit(SIGN_IN_URL_EVENT, url);
+    }
+}
+
 #[tauri::command]
-pub async fn sign_in(shared: Sh<'_>, service: String) -> Result<CliOutput, String> {
+pub async fn sign_in(app: AppHandle, shared: Sh<'_>, service: String) -> Result<CliOutput, String> {
     let shared = shared.inner().clone();
     blocking(move || match service.as_str() {
-        "granola" => shared.cli.run(&["auth", "granola"], None),
-        "google" => shared.cli.run_with_config(&["auth", "google"], None),
+        "granola" => shared
+            .cli
+            .run_streaming(&["auth", "granola"], send_url(&app)),
+        "google" => shared
+            .cli
+            .run_streaming_with_config(&["auth", "google"], send_url(&app)),
         "calendar" => shared.cli.run(&["auth", "calendar"], None),
         _ => Err(anyhow!("unknown service")),
     })
     .await
 }
 
+/// Saves the Google client file and signs in with it.
 #[tauri::command]
-pub async fn install_google_client(shared: Sh<'_>, path: PathBuf) -> Result<CliOutput, String> {
+pub async fn install_google_client(
+    app: AppHandle,
+    shared: Sh<'_>,
+    path: PathBuf,
+) -> Result<CliOutput, String> {
     let shared = shared.inner().clone();
     blocking(move || {
         let path = path.to_string_lossy().into_owned();
         shared
             .cli
-            .run_with_config(&["auth", "google", "--client-file", &path], None)
+            .run_streaming_with_config(&["auth", "google", "--client-file", &path], send_url(&app))
     })
     .await
 }
@@ -364,8 +410,19 @@ pub async fn yogurt_installed() -> Result<bool, String> {
     .await
 }
 
+/// True when `path` or a folder above it has a `.git` (a folder, or a worktree's file).
+pub fn has_git_above(path: &Path) -> bool {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors().any(|a| a.join(".git").exists())
+}
+
 /// `remote` (a repository with a remote), `local` (a repository without) or `none`.
 pub fn git_kind_of(path: &Path) -> &'static str {
+    // No repository anywhere: answer without running git, which on a Mac without the Command
+    // Line Tools would pop up an offer to install them.
+    if !has_git_above(path) {
+        return "none";
+    }
     let git = |args: &[&str]| {
         let mut cmd = Command::new("git");
         cmd.args(args)
@@ -606,6 +663,18 @@ mod tests {
     }
 
     #[test]
+    fn save_outcome_says_whether_the_schedule_was_rewritten() {
+        let r = save_outcome(Some(IntervalAction::Reinstall));
+        assert!(r.schedule_installed && r.note.is_none());
+        let r = save_outcome(None);
+        assert!(!r.schedule_installed && r.note.is_none());
+        for a in [IntervalAction::NoSchedule, IntervalAction::OtherCopy] {
+            let r = save_outcome(Some(a));
+            assert!(!r.schedule_installed && r.note.is_some());
+        }
+    }
+
+    #[test]
     fn save_fields_reports_interval_changes_only() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("vaire/config.toml");
@@ -646,6 +715,18 @@ mod tests {
         let s = scrub(out, "sk-ant-example\n");
         assert_eq!(s.stdout, "bad key [removed]");
         assert_eq!(s.stderr_line, "[removed] rejected");
+    }
+
+    #[test]
+    fn git_is_looked_for_in_the_folder_and_its_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Notes ë/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(!has_git_above(&sub));
+        assert!(!has_git_above(&dir.path().join("absent")));
+        std::fs::create_dir_all(dir.path().join("Notes ë/.git")).unwrap();
+        assert!(has_git_above(&sub));
+        assert!(has_git_above(&dir.path().join("Notes ë")));
     }
 
     #[test]

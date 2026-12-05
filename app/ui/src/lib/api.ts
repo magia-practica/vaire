@@ -91,9 +91,17 @@ export const syncNow = () => invoke<"started" | "already_running">("sync_now");
 export const openWindow = (label: WindowLabel, section?: string) =>
   invoke<void>("open_window", { label, section: section ?? null });
 export const readConfig = () => invoke<ConfigFields | null>("read_config");
-/** Resolves to a short note when the saved interval was not applied to the schedule. */
-export const saveConfig = (fields: ConfigFields) => invoke<string | null>("save_config", { fields });
+/** `commands::SaveOutcome` */
+export interface SaveOutcome {
+  /** Set when the saved interval was not applied to the schedule. */
+  note: string | null;
+  /** The schedule was rewritten with the new interval. */
+  schedule_installed: boolean;
+}
+export const saveConfig = (fields: ConfigFields) => invoke<SaveOutcome>("save_config", { fields });
 export const signIn = (service: Service) => invoke<CliOutput>("sign_in", { service });
+/** The event `sign_in` and `install_google_client` send with the sign-in link the program printed. */
+export const SIGN_IN_URL_EVENT = "sign-in-url";
 export const installGoogleClient = (path: string) => invoke<CliOutput>("install_google_client", { path });
 /** The key goes straight to `vaire auth anthropic`; never keep it after the call. */
 export const storeApiKey = (key: string) => invoke<CliOutput>("store_api_key", { key });

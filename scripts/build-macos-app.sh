@@ -54,7 +54,7 @@ scripts/stage-sidecar.sh "$triple"
   env -u APPLE_SIGNING_IDENTITY -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD \
       -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u APPLE_API_ISSUER \
       -u APPLE_API_KEY -u APPLE_API_KEY_PATH \
-    cargo tauri build --target "$triple" --bundles app --config "{\"version\":\"$version\"}"
+    cargo tauri build --target "$triple" --bundles app --config "{\"version\":\"$version\"}" -- --locked
 )
 
 built="$root/target/$triple/release/bundle/macos/Vaire.app"

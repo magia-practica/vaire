@@ -147,13 +147,25 @@ fn load(state_dir: &Path) -> BTreeMap<String, DateTime<FixedOffset>> {
 
 /// Sends each due condition's notification through `send(title, text)` and records the time in
 /// `state_dir/notified.json` (outside the notes repo). Returns the conditions that were sent.
-pub fn notify_due(conds: &[Condition], state_dir: &Path, now: DateTime<FixedOffset>, send: &mut dyn FnMut(&str, &str) -> bool) -> Vec<Condition> {
+/// True when `exe` is the copy of `vaire` that came with the menu app: inside a macOS bundle,
+/// beside `vaire-menubar` (the Windows install folder, the `.deb`), or the AppImage's copy. Its
+/// notifications then use the menu's wording, since the person may have no terminal set up.
+pub fn runs_from_menu_app(exe: &Path, is_file: &dyn Fn(&Path) -> bool) -> bool {
+    let comps: Vec<_> = exe.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let in_bundle = comps.windows(3).any(|w| w[0].ends_with(".app") && w[1] == "Contents" && w[2] == "MacOS");
+    let gui = if cfg!(windows) { "vaire-menubar.exe" } else { "vaire-menubar" };
+    in_bundle || exe.parent().is_some_and(|d| d.ends_with(".local/share/vaire/bin") || is_file(&d.join(gui)))
+}
+
+/// `menu_app` (see `runs_from_menu_app`) picks `Condition::menu_text` over `Condition::text`.
+pub fn notify_due(conds: &[Condition], state_dir: &Path, now: DateTime<FixedOffset>, menu_app: bool, send: &mut dyn FnMut(&str, &str) -> bool) -> Vec<Condition> {
     let mut last = load(state_dir);
     let mut sent = Vec::new();
     for &c in conds {
         if due(last.get(c.key()).copied(), now) {
             // A notification that did not go out must not silence the condition for 24 h.
-            if send("Vairë", c.text()) {
+            let text = if menu_app { c.menu_text() } else { c.text() };
+            if send("Vairë", text) {
                 last.insert(c.key().to_string(), now);
                 sent.push(c);
             }
@@ -204,6 +216,38 @@ mod tests {
         Condition::ExtractionKey,
         Condition::SyncFailed,
     ];
+
+    #[test]
+    fn bundled_program_is_told_apart_from_a_terminal_install() {
+        let none = |_: &Path| false;
+        assert!(runs_from_menu_app(Path::new("/Applications/Vaire.app/Contents/MacOS/vaire"), &none));
+        assert!(runs_from_menu_app(Path::new("/home/sonia/.local/share/vaire/bin/vaire"), &none));
+        // Beside the GUI (Windows install folder, the .deb's /usr/bin).
+        let gui = Path::new("/usr/bin").join(if cfg!(windows) { "vaire-menubar.exe" } else { "vaire-menubar" });
+        assert!(runs_from_menu_app(Path::new("/usr/bin/vaire"), &|p| p == gui));
+        assert!(!runs_from_menu_app(Path::new("/usr/bin/vaire"), &none));
+        assert!(!runs_from_menu_app(Path::new("/home/sonia/.cargo/bin/vaire"), &none));
+    }
+
+    #[test]
+    fn menu_app_notifications_name_no_commands() {
+        let d = tempfile::tempdir().unwrap();
+        let mut texts = Vec::new();
+        let mut send = |_: &str, text: &str| {
+            texts.push(text.to_string());
+            true
+        };
+        notify_due(&[Condition::GranolaAuth], d.path(), t("2026-12-02T10:00:00-08:00"), true, &mut send);
+        assert_eq!(texts, [Condition::GranolaAuth.menu_text()]);
+        let d = tempfile::tempdir().unwrap();
+        texts.clear();
+        let mut send = |_: &str, text: &str| {
+            texts.push(text.to_string());
+            true
+        };
+        notify_due(&[Condition::GranolaAuth], d.path(), t("2026-12-02T10:00:00-08:00"), false, &mut send);
+        assert_eq!(texts, [Condition::GranolaAuth.text()]);
+    }
 
     #[test]
     fn menu_text_has_no_commands() {
@@ -260,13 +304,13 @@ mod tests {
             true
         };
         let now = t("2026-12-02T10:00:00-08:00");
-        let got = notify_due(&[Condition::GranolaAuth, Condition::GitBusy], d.path(), now, &mut send);
+        let got = notify_due(&[Condition::GranolaAuth, Condition::GitBusy], d.path(), now, false, &mut send);
         assert_eq!(got, vec![Condition::GranolaAuth, Condition::GitBusy]);
         // Same conditions two hours later: nothing. A new condition: sent.
-        let got = notify_due(&[Condition::GranolaAuth, Condition::GoogleAuth], d.path(), t("2026-12-02T12:00:00-08:00"), &mut send);
+        let got = notify_due(&[Condition::GranolaAuth, Condition::GoogleAuth], d.path(), t("2026-12-02T12:00:00-08:00"), false, &mut send);
         assert_eq!(got, vec![Condition::GoogleAuth]);
         // Next day: due again.
-        let got = notify_due(&[Condition::GranolaAuth], d.path(), t("2026-12-03T10:30:00-08:00"), &mut send);
+        let got = notify_due(&[Condition::GranolaAuth], d.path(), t("2026-12-03T10:30:00-08:00"), false, &mut send);
         assert_eq!(got, vec![Condition::GranolaAuth]);
         assert_eq!(sent.len(), 4);
         assert!(sent[0].contains("vaire auth granola"), "{}", sent[0]);
@@ -277,7 +321,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("notified.json"), "{not json").unwrap();
         let mut n = 0;
-        let got = notify_due(&[Condition::GitBusy], d.path(), t("2026-12-02T10:00:00-08:00"), &mut |_, _| {
+        let got = notify_due(&[Condition::GitBusy], d.path(), t("2026-12-02T10:00:00-08:00"), false, &mut |_, _| {
             n += 1;
             true
         });
@@ -329,9 +373,9 @@ mod tests {
             n += 1;
             true
         };
-        let got = notify_due(&[Condition::ExtractionKey], d.path(), t("2026-12-02T10:00:00-08:00"), &mut send);
+        let got = notify_due(&[Condition::ExtractionKey], d.path(), t("2026-12-02T10:00:00-08:00"), false, &mut send);
         assert_eq!(got, vec![Condition::ExtractionKey]);
-        let got = notify_due(&[Condition::ExtractionKey], d.path(), t("2026-12-02T12:00:00-08:00"), &mut send);
+        let got = notify_due(&[Condition::ExtractionKey], d.path(), t("2026-12-02T12:00:00-08:00"), false, &mut send);
         assert!(got.is_empty());
         assert_eq!(n, 1);
     }
@@ -366,7 +410,7 @@ mod tests {
         };
         for h in 0..30 {
             let at = t("2026-12-02T10:00:00-08:00") + Duration::hours(h);
-            notify_due(&fatal_conditions("bad config"), d.path(), at, &mut send);
+            notify_due(&fatal_conditions("bad config"), d.path(), at, false, &mut send);
         }
         assert_eq!(n, 2, "hourly failures over 30 hours notify twice");
     }
@@ -390,10 +434,10 @@ mod tests {
     #[test]
     fn a_failed_delivery_is_not_recorded_and_is_retried_next_run() {
         let d = tempfile::tempdir().unwrap();
-        let got = notify_due(&[Condition::GoogleAuth], d.path(), t("2026-12-02T10:00:00-08:00"), &mut |_, _| false);
+        let got = notify_due(&[Condition::GoogleAuth], d.path(), t("2026-12-02T10:00:00-08:00"), false, &mut |_, _| false);
         assert!(got.is_empty());
         assert!(!d.path().join("notified.json").exists());
-        let got = notify_due(&[Condition::GoogleAuth], d.path(), t("2026-12-02T11:00:00-08:00"), &mut |_, _| true);
+        let got = notify_due(&[Condition::GoogleAuth], d.path(), t("2026-12-02T11:00:00-08:00"), false, &mut |_, _| true);
         assert_eq!(got, vec![Condition::GoogleAuth]);
     }
 }

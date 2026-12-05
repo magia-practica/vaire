@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { signIn, yogurtInstalled, type CliOutput } from "../lib/api";
   import type { SetupData } from "./steps";
+  import SignInLink from "../lib/SignInLink.svelte";
   let { d }: { d: SetupData } = $props();
   let hasYogurt = $state(false);
   let busy = $state(false);
@@ -32,6 +33,7 @@
 <label><input type="checkbox" bind:checked={d.granola} /> Granola</label>
 {#if d.granola}
   <p><button onclick={granola} disabled={busy}>Sign in to Granola</button></p>
+  <SignInLink active={busy} />
   {#if msg}<p class={msg.ok ? "ok" : "fail"}>{msg.ok ? "Signed in." : msg.stderr_line || "Sign-in failed."}</p>{/if}
 {/if}
 <label><input type="checkbox" bind:checked={d.gemini} /> Gemini notes (needs Google)</label>

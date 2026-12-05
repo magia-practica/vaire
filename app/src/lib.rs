@@ -18,8 +18,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::cli::{Cli, SyncStart};
 use crate::menu::{
-    condition_target, keep_already_syncing, menu_model, report_schedule_state, schedule_mismatch,
-    window_target, with_already_syncing, Icon, MenuModel, ScheduleState,
+    condition_target, keep_already_syncing, menu_model, poll_refresh, report_schedule_state,
+    schedule_mismatch, window_target, with_already_syncing, Icon, MenuModel, ScheduleState,
 };
 
 const TRAY_ID: &str = "vaire";
@@ -505,12 +505,13 @@ fn start_background(app: &AppHandle, shared: &Arc<Shared>) {
             )
         };
         let mut seen = stamp(&shared3);
+        let mut tick = 0u64;
         loop {
             std::thread::sleep(POLL);
+            tick = tick.wrapping_add(1);
             let now = stamp(&shared3);
-            // While "Already syncing" is showing, look again every cycle: it expires by time.
             let waiting = shared3.already_syncing.lock().unwrap().is_some();
-            if now != seen || waiting {
+            if poll_refresh(now != seen, waiting, tick) {
                 seen = now;
                 refresh(&app3, &shared3);
             }
@@ -577,11 +578,16 @@ pub(crate) fn open_window(
         return Ok(());
     }
     let url = WebviewUrl::App(format!("index.html#/{route}").into());
+    // An accessory (menu-bar) app is not active when its menu is used, so a new window would
+    // open behind the frontmost app without asking for focus.
     WebviewWindowBuilder::new(app, label, url)
         .title(title)
         .inner_size(480.0, 600.0)
+        .focused(true)
         .build()
-        .map(|_| ())
+        .map(|w| {
+            let _ = w.set_focus();
+        })
         .map_err(|e| {
             eprintln!("vaire-menubar: cannot open a window ({})", error_kind(&e));
             "cannot open the window".to_string()

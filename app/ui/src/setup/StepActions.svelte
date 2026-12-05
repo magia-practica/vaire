@@ -38,7 +38,7 @@
 <h2>Action items</h2>
 {#if ready !== null}
   <p class={ready ? "ok" : "muted"}>
-    {ready ? "Claude Code is installed and signed in." : "Claude Code was not found, or is not signed in."}
+    {ready ? "Claude Code is installed." : "Claude Code was not found."}
   </p>
 {/if}
 <label><input type="radio" bind:group={d.extraction} value="claude" /> Use Claude Code</label>

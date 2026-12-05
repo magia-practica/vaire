@@ -195,6 +195,15 @@ pub fn keep_already_syncing(
     }
 }
 
+/// The menu is rebuilt at least every this many polls, so its time label ages.
+pub const REFRESH_EVERY: u64 = 6;
+
+/// Whether poll number `tick` rebuilds the menu: the status files changed, "Already syncing"
+/// is showing (it expires by time), or it is time for the regular refresh.
+pub fn poll_refresh(changed: bool, waiting: bool, tick: u64) -> bool {
+    changed || waiting || tick.is_multiple_of(REFRESH_EVERY)
+}
+
 /// True when the installed schedule runs a different program than this app's bundled one
 /// (`sidecar`). Both paths are canonicalized, so a symlink to the bundled copy is the same
 /// program; an installed path that cannot be canonicalized (it is gone) is compared as given.
@@ -383,6 +392,19 @@ mod tests {
         let m = with_already_syncing(menu_model(None, running, ScheduleState::ThisCopy, now));
         assert_eq!(m.status_line, ALREADY_SYNCING);
         assert!(!m.sync_enabled);
+    }
+
+    #[test]
+    fn menu_refreshes_on_change_and_every_sixth_poll() {
+        assert!(poll_refresh(true, false, 1));
+        assert!(poll_refresh(false, true, 1));
+        for tick in 1..6 {
+            assert!(!poll_refresh(false, false, tick), "{tick}");
+        }
+        // Every 30 s at a 5 s poll, so "Last sync 10:03" turns into "Mon 10:03" on time.
+        assert!(poll_refresh(false, false, 6));
+        assert!(poll_refresh(false, false, 12));
+        assert_eq!(REFRESH_EVERY * 5, 30);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! the last stderr line, which callers may show.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -72,6 +72,49 @@ pub struct Cli {
     /// Passed as `--config PATH` to the subcommands that take it (debug builds only; see
     /// `config_override` in lib.rs).
     config: Option<PathBuf>,
+}
+
+/// Variables an AppImage's launcher sets for the GUI's own libraries; passed on, they can break
+/// the `vaire` program and whatever it runs (git, claude).
+const APPIMAGE_VARS: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PERLLIB",
+    "QT_PLUGIN_PATH",
+];
+const APPIMAGE_PREFIXES: &[&str] = &["GIO_", "GDK_PIXBUF_", "GTK_"];
+
+/// Of the variable names `names`, the ones to remove from a child started inside an AppImage.
+pub fn appimage_env_to_remove(names: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    names
+        .filter(|n| {
+            let n = n.to_string_lossy();
+            APPIMAGE_VARS.contains(&n.as_ref())
+                || APPIMAGE_PREFIXES.iter().any(|p| n.starts_with(p))
+        })
+        .collect()
+}
+
+/// The sign-in link in a line of `vaire auth` output: a line that is just an `https://` URL.
+pub fn sign_in_url(line: &str) -> Option<&str> {
+    let line = line.trim();
+    (line.starts_with("https://") && !line.contains(char::is_whitespace)).then_some(line)
+}
+
+/// The last non-empty line of `stderr`, trimmed.
+fn last_line(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 /// Keeps Windows from flashing a console for a spawned program. Every spawn goes through here.
@@ -152,6 +195,11 @@ impl Cli {
     fn command<S: AsRef<OsStr>>(&self, args: &[S]) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix).args(args);
+        if std::env::var_os("APPIMAGE").is_some_and(|a| !a.is_empty()) {
+            for name in appimage_env_to_remove(std::env::vars_os().map(|(k, _)| k)) {
+                cmd.env_remove(name);
+            }
+        }
         no_window(&mut cmd);
         cmd
     }
@@ -176,18 +224,63 @@ impl Cli {
             let _ = pipe.write_all(text.as_bytes());
         }
         let out = child.wait_with_output().context("cannot wait for vaire")?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr_line = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .to_string();
         Ok(CliOutput {
             ok: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr_line,
+            stderr_line: last_line(&out.stderr),
+        })
+    }
+
+    /// Like `run_with_config`, for sign-ins that wait on a browser: reads stdout as it comes and
+    /// hands `on_url` the first sign-in link it prints (see `sign_in_url`), nothing else.
+    pub fn run_streaming_with_config(
+        &self,
+        args: &[&str],
+        on_url: impl FnMut(&str),
+    ) -> Result<CliOutput> {
+        self.run_streaming(&self.with_config_args(args), on_url)
+    }
+
+    pub fn run_streaming<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        mut on_url: impl FnMut(&str),
+    ) -> Result<CliOutput> {
+        let mut cmd = self.command(args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("cannot start vaire")?;
+        // Read stderr on the side so a full pipe cannot stall the program.
+        let mut err_pipe = child.stderr.take();
+        let err = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = err_pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut stdout = Vec::new();
+        let mut sent = false;
+        if let Some(pipe) = child.stdout.take() {
+            let mut reader = BufReader::new(pipe);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                if !sent {
+                    if let Some(url) = sign_in_url(&String::from_utf8_lossy(&line)) {
+                        on_url(url);
+                        sent = true;
+                    }
+                }
+                stdout.append(&mut line);
+            }
+        }
+        let status = child.wait().context("cannot wait for vaire")?;
+        let stderr = err.join().unwrap_or_default();
+        Ok(CliOutput {
+            ok: status.success(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr_line: last_line(&stderr),
         })
     }
 
@@ -252,6 +345,13 @@ mod tests {
     echo '{"level":"ok","name":"config","detail":"loads"}'
     echo '{"level":"fail","name":"granola","detail":"no token"}'
     exit 1 ;;
+  sign-in)
+    echo "Sign in to Granola in your browser. If it does not open, visit:"
+    echo "  https://example.com/oauth?client=dmitri"
+    echo "https://example.com/second"
+    echo "first" >&2
+    echo "last" >&2
+    exit 0 ;;
   echo-stdin)
     n=$(wc -c | tr -d ' ')
     echo "stdin=$n"
@@ -297,6 +397,32 @@ esac
     }
 
     #[test]
+    fn appimage_variables_are_kept_from_the_program() {
+        let vars = [
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "APPDIR",
+            "APPIMAGE",
+            "ARGV0",
+            "GIO_MODULE_DIR",
+            "GDK_PIXBUF_MODULE_FILE",
+            "GTK_PATH",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PERLLIB",
+            "QT_PLUGIN_PATH",
+            "HOME",
+            "PATH",
+            "XDG_CONFIG_HOME",
+            "GTKX",
+        ]
+        .map(OsString::from);
+        let removed = appimage_env_to_remove(vars.iter().cloned());
+        let kept: Vec<_> = vars.iter().filter(|v| !removed.contains(v)).collect();
+        assert_eq!(kept, ["HOME", "PATH", "XDG_CONFIG_HOME", "GTKX"]);
+    }
+
+    #[test]
     fn appimage_copy_only_when_changed() {
         let dir = tempfile::tempdir().unwrap();
         let bundled = dir.path().join("bundled");
@@ -323,6 +449,27 @@ esac
         assert!(!out.ok);
         assert_eq!(out.stdout.trim(), "stdin=14");
         assert_eq!(out.stderr_line, "second");
+    }
+
+    #[test]
+    fn streaming_run_hands_over_only_the_first_sign_in_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut urls = Vec::new();
+        let out = fake(dir.path())
+            .run_streaming(&["sign-in"], |line| urls.push(line.to_string()))
+            .unwrap();
+        assert_eq!(urls, ["https://example.com/oauth?client=dmitri"]);
+        // The final result is the same as `run`'s.
+        assert!(out.ok);
+        assert!(out.stdout.contains("If it does not open"));
+        assert_eq!(out.stderr_line, "last");
+        assert_eq!(sign_in_url("Sign in at https://example.com"), None);
+        assert_eq!(sign_in_url("http://example.com"), None);
+        assert_eq!(
+            sign_in_url(" https://example.com/x \r"),
+            Some("https://example.com/x")
+        );
+        assert_eq!(sign_in_url("https://example.com/x y"), None);
     }
 
     #[test]

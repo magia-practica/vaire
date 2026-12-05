@@ -26,6 +26,7 @@
     type StatusReport,
   } from "../lib/api";
   import GoogleGuide from "../lib/GoogleGuide.svelte";
+  import SignInLink from "../lib/SignInLink.svelte";
   import { GIT_TEXT, INTERVALS, isMac } from "../setup/steps";
 
   // The section ids `menu::SECTIONS` allows, in page order.
@@ -62,6 +63,7 @@
   let error = $state("");
   let notice = $state<Record<string, string>>({});
   let apiKeyField = $state<HTMLInputElement>();
+  let signingIn = $state<Service | null>(null);
 
   const sectionFromHash = (): Section | null => {
     const s = location.hash.replace(/^#\//, "").split("/")[1];
@@ -167,7 +169,7 @@
     saved = false;
     error = "";
     try {
-      const note = await saveConfig(fields());
+      const { note } = await saveConfig(fields());
       saved = true;
       notice = { ...notice, interval: note ?? "" };
       await refreshStatus();
@@ -181,11 +183,14 @@
 
   async function reauth(service: Service) {
     notice = { ...notice, [service]: "Waiting for sign-in…" };
+    signingIn = service;
     try {
       const out = await signIn(service);
       notice = { ...notice, [service]: out.ok ? "Signed in." : out.stderr_line || "Sign-in failed." };
     } catch (e) {
       notice = { ...notice, [service]: String(e) };
+    } finally {
+      signingIn = null;
     }
   }
 
@@ -338,7 +343,12 @@
     {#if hasYogurt || yogurt}
       <label><input type="checkbox" bind:checked={yogurt} /> Yogurt</label>
     {/if}
-    <label><input type="checkbox" bind:checked={claudeMeetings} /> Claude Meetings</label>
+    <label>
+      <input type="checkbox" bind:checked={claudeMeetings} disabled={git !== "remote" && !claudeMeetings} /> Claude Meetings
+    </label>
+    {#if git !== "remote"}
+      <p class="muted">Claude Meetings needs a notes folder that is a git repository with a remote.</p>
+    {/if}
     {#if SOURCES.length}
       <ul class="plain">
         {#each SOURCES as s}
@@ -359,6 +369,7 @@
         {#if notice.google}<span class="muted">{notice.google}</span>{/if}
       </p>
     {/if}
+    <SignInLink active={signingIn === "granola" || signingIn === "google"} />
   </section>
 
   <section id="sec-google">
@@ -370,7 +381,7 @@
     <h2>Action items</h2>
     {#if claudeOk !== null}
       <p class={claudeOk ? "ok" : "muted"}>
-        {claudeOk ? "Claude Code is installed and signed in." : "Claude Code was not found, or is not signed in."}
+        {claudeOk ? "Claude Code is installed." : "Claude Code was not found."}
       </p>
     {/if}
     <label><input type="radio" bind:group={extraction} value="claude" /> Use Claude Code</label>

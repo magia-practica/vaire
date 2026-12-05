@@ -51,9 +51,12 @@
     busy = true;
     error = "";
     try {
-      await saveConfig({ ...noFields(), interval_minutes: d.interval });
-      const out = await installSchedule();
-      if (!out.ok) throw new Error(out.stderr_line || "The schedule was not installed.");
+      const saved = await saveConfig({ ...noFields(), interval_minutes: d.interval });
+      // Saving already rewrote this app's schedule when the interval changed.
+      if (!saved.schedule_installed) {
+        const out = await installSchedule();
+        if (!out.ok) throw new Error(out.stderr_line || "The schedule was not installed.");
+      }
       await setAutostart(d.autostart);
       await syncNow();
       await getCurrentWindow().close();

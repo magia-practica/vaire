@@ -25,7 +25,6 @@ pub struct ConfigFields {
     pub interval_minutes: Option<u32>,
 }
 
-/// Sets `item[key]` to `new`, keeping the old value's comments and spacing when it had one.
 /// Does the value already in the file mean `new`? Arrays compare by element, so layout is
 /// irrelevant; with `is_path` a leading `~` in the file's text counts as the home folder.
 fn same_value(old: &Value, new: &Value, is_path: bool) -> bool {

@@ -2,6 +2,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { installGoogleClient, signIn, type CliOutput } from "./api";
+  import SignInLink from "./SignInLink.svelte";
 
   let { onsignedin }: { onsignedin?: () => void } = $props();
 
@@ -21,7 +22,11 @@
         directory: false,
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
-      if (typeof picked === "string") clientMsg = await installGoogleClient(picked);
+      if (typeof picked === "string") {
+        // Saving the client also signs in with it.
+        clientMsg = await installGoogleClient(picked);
+        if (clientMsg.ok) onsignedin?.();
+      }
     } catch (e) {
       clientMsg = { ok: false, stdout: "", stderr_line: String(e) };
     } finally {
@@ -78,11 +83,12 @@
     <li>
       <button onclick={chooseFile} disabled={busy}>Choose the downloaded file…</button>
       {#if clientMsg}
-        <span class:err={!clientMsg.ok} role="status">{line(clientMsg, "Client saved.")}</span>
+        <span class:err={!clientMsg.ok} role="status">{line(clientMsg, "Client saved and signed in.")}</span>
       {/if}
+      <SignInLink active={busy} />
     </li>
     <li>
-      <button onclick={doSignIn} disabled={busy}>Sign in with Google</button>
+      <button onclick={doSignIn} disabled={busy}>{clientMsg?.ok ? "Sign in again" : "Sign in with Google"}</button>
       {#if signInMsg}
         <span class:err={!signInMsg.ok} role="status">{line(signInMsg, "Signed in to Google.")}</span>
       {/if}

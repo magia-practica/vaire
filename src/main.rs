@@ -178,7 +178,8 @@ fn write_status(state_dir: &std::path::Path, run: &vaire::status::LastRun) {
 }
 
 fn notify(conds: &[vaire::notify::Condition], state_dir: &std::path::Path, now: chrono::DateTime<chrono::FixedOffset>) {
-    vaire::notify::notify_due(conds, state_dir, now, &mut vaire::notify::desktop);
+    let menu_app = std::env::current_exe().is_ok_and(|exe| vaire::notify::runs_from_menu_app(&exe, &|p| p.is_file()));
+    vaire::notify::notify_due(conds, state_dir, now, menu_app, &mut vaire::notify::desktop);
 }
 
 /// Counts, keys, source names and content-free errors only.
