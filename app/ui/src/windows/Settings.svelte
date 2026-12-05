@@ -2,11 +2,13 @@
   import { onMount, tick } from "svelte";
   import { ask, open } from "@tauri-apps/plugin-dialog";
   import {
+    adoptSchedule,
     appVersion,
     autostartEnabled,
     claudeReady,
     getStatus,
     gitKind,
+    installSchedule,
     noFields,
     openConfigFile,
     openLogsFolder,
@@ -17,6 +19,7 @@
     signIn,
     storeApiKey,
     yogurtInstalled,
+    type CliOutput,
     type ConfigFields,
     type GitKind,
     type Service,
@@ -228,6 +231,19 @@
     }
   }
 
+  /** Turn on syncing (install) or Use this app's copy (adopt), then read the schedule again. */
+  async function scheduleAction(f: () => Promise<CliOutput>, okText: string) {
+    notice = { ...notice, schedule: "" };
+    try {
+      const out = await f();
+      if (out.ok && autostart) await setAutostart(true);
+      notice = { ...notice, schedule: out.ok ? okText : out.stderr_line || "The schedule was not changed." };
+    } catch (e) {
+      notice = { ...notice, schedule: String(e) };
+    }
+    await refreshStatus();
+  }
+
   async function run(key: string, f: () => Promise<void>) {
     try {
       await f();
@@ -377,6 +393,20 @@
         {#each INTERVALS as [minutes, label]}<option value={minutes}>{label}</option>{/each}
       </select>
     </label>
+    {#if status?.schedule_state === "not_installed"}
+      <p>
+        Not installed
+        <button onclick={() => scheduleAction(installSchedule, "Syncing is on.")}>Turn on syncing</button>
+      </p>
+    {:else if status?.schedule_state === "other_copy"}
+      <p>
+        Runs another copy ({status.schedule?.program})
+        <button onclick={() => scheduleAction(adoptSchedule, "Now using this app's copy.")}>Use this app's copy</button>
+      </p>
+    {:else if status?.schedule_state === "this_copy"}
+      <p>This app's copy</p>
+    {/if}
+    {#if notice.schedule}<p class="muted">{notice.schedule}</p>{/if}
     <label><input type="checkbox" bind:checked={autostart} onchange={toggleAutostart} /> Start Vairë menu at login</label>
     {#if notice.interval}<p class="muted">{notice.interval}</p>{/if}
     {#if notice.autostart}<p class="fail">{notice.autostart}</p>{/if}

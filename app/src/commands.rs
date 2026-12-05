@@ -17,7 +17,7 @@ use vaire::status::StatusReport;
 
 use crate::cli::{self, CliOutput, SyncStart};
 use crate::config_edit::{self, ConfigFields};
-use crate::menu::{schedule_mismatch, window_target, MenuModel};
+use crate::menu::{report_schedule_state, window_target, MenuModel, ScheduleState};
 use crate::{apply_report, config_path, current_model, prefs, recompute_schedule, refresh, Shared};
 
 type Sh<'a> = State<'a, Arc<Shared>>;
@@ -51,14 +51,35 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| one_line(&e))
 }
 
+/// `vaire status --json` plus what the schedule runs compared with this app's copy, so the
+/// windows never compare paths themselves.
+#[derive(Serialize, Debug)]
+pub struct StatusView {
+    #[serde(flatten)]
+    pub report: StatusReport,
+    pub schedule_state: ScheduleState,
+}
+
+pub fn status_view(report: StatusReport, bundled: &Path) -> StatusView {
+    let schedule_state = report_schedule_state(
+        report.config_ok,
+        report.schedule.as_ref().map(|s| s.program.as_path()),
+        bundled,
+    );
+    StatusView {
+        report,
+        schedule_state,
+    }
+}
+
 #[tauri::command]
-pub async fn get_status(app: AppHandle, shared: Sh<'_>) -> Result<StatusReport, String> {
+pub async fn get_status(app: AppHandle, shared: Sh<'_>) -> Result<StatusView, String> {
     let shared = shared.inner().clone();
     blocking(move || {
         let report = shared.cli.status()?;
         apply_report(&shared, &report);
         refresh(&app, &shared);
-        Ok(report)
+        Ok(status_view(report, &shared.bundled))
     })
     .await
 }
@@ -148,10 +169,11 @@ pub enum IntervalAction {
 }
 
 pub fn interval_action(installed: Option<&Path>, bundled: &Path) -> IntervalAction {
-    match installed {
-        None => IntervalAction::NoSchedule,
-        Some(p) if schedule_mismatch(Some(p), bundled) => IntervalAction::OtherCopy,
-        Some(_) => IntervalAction::Reinstall,
+    // The config was just saved, so it loads.
+    match report_schedule_state(true, installed, bundled) {
+        ScheduleState::NotInstalled | ScheduleState::Unknown => IntervalAction::NoSchedule,
+        ScheduleState::OtherCopy => IntervalAction::OtherCopy,
+        ScheduleState::ThisCopy => IntervalAction::Reinstall,
     }
 }
 
@@ -187,10 +209,10 @@ pub async fn save_config(
                 Ok(None)
             }
             IntervalAction::NoSchedule => Ok(Some(
-                "Saved. The new interval applies when the schedule is next installed.".into(),
+                "Saved. The new interval applies when you turn on syncing.".into(),
             )),
             IntervalAction::OtherCopy => Ok(Some(
-                "Saved. The schedule runs a different copy of the program, so the new interval applies when this app's copy is used.".into(),
+                "Saved. The schedule runs another copy of the program, so the new interval applies when you use this app's copy.".into(),
             )),
         }
     })
@@ -549,6 +571,35 @@ mod tests {
             interval_action(Some(bundled), bundled),
             IntervalAction::Reinstall
         );
+    }
+
+    #[test]
+    fn status_view_adds_the_schedule_state() {
+        let bundled = Path::new("/nonexistent/Vaire.app/vaire");
+        let report = StatusReport {
+            app_version: "0.1.0".into(),
+            config_path: None,
+            config_ok: true,
+            config_error: None,
+            notes_path: None,
+            last_run: None,
+            running_since: None,
+            schedule: Some(vaire::schedule::InstalledSchedule {
+                program: PathBuf::from("/nonexistent/.cargo/bin/vaire"),
+                interval_minutes: Some(60),
+            }),
+        };
+        let v = serde_json::to_value(status_view(report.clone(), bundled)).unwrap();
+        // The report's own fields stay at the top level, beside the state.
+        assert_eq!(v["schedule_state"], "other_copy");
+        assert_eq!(v["config_ok"], true);
+        assert_eq!(v["schedule"]["program"], "/nonexistent/.cargo/bin/vaire");
+        let none = StatusReport {
+            schedule: None,
+            ..report
+        };
+        let v = serde_json::to_value(status_view(none, bundled)).unwrap();
+        assert_eq!(v["schedule_state"], "not_installed");
     }
 
     #[test]

@@ -30,6 +30,7 @@ export interface InstalledSchedule {
   interval_minutes: number | null;
 }
 
+/** `commands::StatusView`: `vaire status --json` plus `schedule_state`. */
 export interface StatusReport {
   app_version: string;
   config_path: string | null;
@@ -39,7 +40,11 @@ export interface StatusReport {
   last_run: LastRun | null;
   running_since: string | null;
   schedule: InstalledSchedule | null;
+  /** `menu::ScheduleState`: what the schedule runs compared with this app's copy. */
+  schedule_state: ScheduleState;
 }
+
+export type ScheduleState = "unknown" | "not_installed" | "other_copy" | "this_copy";
 
 /** `menu::MenuModel`: the tray's lines. */
 export interface MenuModel {
