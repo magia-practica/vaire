@@ -98,15 +98,50 @@ impl ClientFile {
         #[derive(Deserialize)]
         struct File {
             installed: Option<Installed>,
+            web: Option<Value>,
         }
         let text = std::fs::read_to_string(path).with_context(|| format!("reading Google client file {}", path.display()))?;
         let file: File = serde_json::from_str(&text).context("Google client file is not valid JSON")?;
-        let i = file
-            .installed
-            .filter(|i| !i.client_id.is_empty())
-            .ok_or_else(|| anyhow!("Google client file is not a Desktop app client (no `installed` client_id)"))?;
+        let i = file.installed.filter(|i| !i.client_id.is_empty()).ok_or_else(|| {
+            if file.web.is_some() {
+                anyhow!("this is not a Google 'Desktop app' client file (it is a 'Web application' client); create an OAuth client of type Desktop app")
+            } else {
+                anyhow!("this is not a Google 'Desktop app' client file (no `installed` client_id)")
+            }
+        })?;
         Ok(ClientFile { client_id: i.client_id, client_secret: i.client_secret.filter(|s| !s.is_empty()) })
     }
+}
+
+/// Validates `src` as a Desktop-app client file and installs it at `dest` (parent dir created).
+/// The file is written to a temp file beside `dest` with mode 0o600 and renamed into place, so
+/// it is never readable by others, not even briefly.
+pub fn install_client_file(src: &Path, dest: &Path) -> Result<()> {
+    ClientFile::load(src)?;
+    let bytes = std::fs::read(src).with_context(|| format!("reading Google client file {}", src.display()))?;
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = dir.join(format!(".google-client.json.{}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, dest)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::Error::new(e).context(format!("writing Google client file {}", dest.display())));
+    }
+    Ok(())
 }
 
 fn now_secs() -> i64 {
@@ -395,5 +430,44 @@ mod tests {
         assert!(token_error(true, 400, Some("invalid_grant")).is::<GoogleReconnect>());
         assert!(token_error(false, 400, Some("invalid_grant")).is::<GoogleSignInFailed>());
         assert_eq!(token_error(true, 500, None).to_string(), "Google token endpoint failed with status 500");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vaire-gclient-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn install_client_file_accepts_installed_and_sets_0600() {
+        let d = scratch("ok");
+        let src = d.join("src.json");
+        std::fs::write(&src, r#"{"installed":{"client_id":"id.example.com","client_secret":"s"}}"#).unwrap();
+        let dest = d.join("nested").join("google-client.json");
+        install_client_file(&src, &dest).unwrap();
+        assert_eq!(ClientFile::load(&dest).unwrap().client_id, "id.example.com");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // No temp file is left behind.
+        assert_eq!(std::fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+        // Installing over an existing file replaces it.
+        install_client_file(&src, &dest).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn install_client_file_rejects_web_client() {
+        let d = scratch("web");
+        let src = d.join("src.json");
+        std::fs::write(&src, r#"{"web":{"client_id":"id.example.com"}}"#).unwrap();
+        let dest = d.join("google-client.json");
+        let err = install_client_file(&src, &dest).unwrap_err();
+        assert!(format!("{err:#}").contains("Desktop app"), "{err:#}");
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

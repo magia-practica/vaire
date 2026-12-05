@@ -38,7 +38,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install Vairë (README step 3)
-        run: cargo install --git "$REPO_URL" --branch "$REPO_BRANCH" --locked
+        run: cargo install --git "$REPO_URL" --branch "$REPO_BRANCH" --locked vaire
       - name: Check the version (README step 4)
         run: vaire --version
 
@@ -57,7 +57,7 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-          cargo install --git $env:REPO_URL --branch $env:REPO_BRANCH --locked
+          cargo install --git $env:REPO_URL --branch $env:REPO_BRANCH --locked vaire
       - name: Check the version (README step 4)
         shell: pwsh
         run: |

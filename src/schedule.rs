@@ -1,4 +1,4 @@
-//! `vaire install-schedule`: an hourly run through launchd (macOS), a systemd user timer
+//! `vaire install-schedule`: a periodic run (every 15 minutes to every 4 hours, hourly by default) through launchd (macOS), a systemd user timer
 //! (Linux) or Task Scheduler (Windows). The generated files and arguments are pure functions
 //! so they are unit-tested; only `install` touches the system.
 
@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 pub const LABEL: &str = "com.ignotietquasiocculti.vaire";
 /// The label (and plist name) used before the bundle ID changed; an upgrade removes this job.
 pub const LEGACY_LABEL: &str = "io.github.codefriar.vaire";
-pub const INTERVAL_SECS: u32 = 3600;
 const TASK_NAME: &str = "vaire";
+
+/// "hourly" for 60, else "every N minutes", for messages and unit descriptions.
+fn interval_phrase(minutes: u32) -> String {
+    if minutes == 60 { "hourly".to_string() } else { format!("every {minutes} minutes") }
+}
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -112,7 +117,8 @@ pub fn reload_agent(
     unreachable!("the loop returns or bails on its last attempt")
 }
 
-pub fn launchd_plist(exe: &Path, log_dir: &Path, path_env: &str, config: Option<&Path>) -> String {
+pub fn launchd_plist(exe: &Path, log_dir: &Path, path_env: &str, config: Option<&Path>, interval_minutes: u32) -> String {
+    let interval_secs = interval_minutes * 60;
     let config_args = config.map_or(String::new(), |c| format!("\n        <string>--config</string>\n        <string>{}</string>", xml_escape(&c.to_string_lossy())));
     let exe = xml_escape(&exe.to_string_lossy());
     let out = xml_escape(&log_dir.join("launchd.out.log").to_string_lossy());
@@ -131,7 +137,7 @@ pub fn launchd_plist(exe: &Path, log_dir: &Path, path_env: &str, config: Option<
         <string>sync</string>{config_args}
     </array>
     <key>StartInterval</key>
-    <integer>{INTERVAL_SECS}</integer>
+    <integer>{interval_secs}</integer>
     <key>RunAtLoad</key>
     <false/>
     <key>StandardOutPath</key>
@@ -162,14 +168,24 @@ fn systemd_path(runner_dir: Option<&Path>) -> String {
     }
 }
 
-pub fn systemd_units(exe: &Path, runner_dir: Option<&Path>, config: Option<&Path>) -> (String, String) {
+pub fn systemd_units(exe: &Path, runner_dir: Option<&Path>, config: Option<&Path>, interval_minutes: u32) -> (String, String) {
     let service = format!(
         "[Unit]\nDescription=Vairë meeting notes sync\n\n[Service]\nType=oneshot\nEnvironment=PATH={}\nExecStart={} sync{}\n",
         systemd_path(runner_dir),
         systemd_quote(&exe.to_string_lossy()),
         config.map_or(String::new(), |c| format!(" --config {}", systemd_quote(&c.to_string_lossy())))
     );
-    let timer = "[Unit]\nDescription=Run the Vairë meeting notes sync hourly\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\nUnit=vaire.service\n\n[Install]\nWantedBy=timers.target\n".to_string();
+    let on_calendar = match interval_minutes {
+        15 => "*:0/15",
+        30 => "*:0/30",
+        120 => "0/2:00",
+        240 => "0/4:00",
+        _ => "hourly",
+    };
+    let timer = format!(
+        "[Unit]\nDescription=Run the Vairë meeting notes sync {}\n\n[Timer]\nOnCalendar={on_calendar}\nPersistent=true\nUnit=vaire.service\n\n[Install]\nWantedBy=timers.target\n",
+        interval_phrase(interval_minutes)
+    );
     (service, timer)
 }
 
@@ -183,16 +199,24 @@ fn task_arguments(config: Option<&Path>) -> String {
 
 /// Plain `schtasks /Create`; Task Scheduler cannot set "start when available" this way, so
 /// [`schtasks_xml`] is tried first and these arguments are the fallback.
-pub fn schtasks_args(exe: &Path, config: Option<&Path>) -> Vec<String> {
-    ["/Create", "/SC", "HOURLY", "/TN", TASK_NAME, "/TR"]
+pub fn schtasks_args(exe: &Path, config: Option<&Path>, interval_minutes: u32) -> Vec<String> {
+    let schedule: Vec<String> = match interval_minutes {
+        m if m < 60 => vec!["MINUTE".into(), "/MO".into(), m.to_string()],
+        60 => vec!["HOURLY".into()],
+        m => vec!["HOURLY".into(), "/MO".into(), (m / 60).to_string()],
+    };
+    ["/Create", "/SC"]
         .iter()
         .map(|s| s.to_string())
+        .chain(schedule)
+        .chain(["/TN", TASK_NAME, "/TR"].iter().map(|s| s.to_string()))
         .chain([format!("\"{}\" {}", exe.display(), task_arguments(config)), "/F".to_string()])
         .collect()
 }
 
 /// The task definition with "start when available" (run a missed hour when the PC wakes).
-pub fn schtasks_xml(exe: &Path, config: Option<&Path>) -> String {
+pub fn schtasks_xml(exe: &Path, config: Option<&Path>, interval_minutes: u32) -> String {
+    let interval = if interval_minutes < 60 { format!("PT{interval_minutes}M") } else { format!("PT{}H", interval_minutes / 60) };
     let exe = xml_escape(&exe.to_string_lossy());
     let args = xml_escape(&task_arguments(config));
     format!(
@@ -201,7 +225,7 @@ pub fn schtasks_xml(exe: &Path, config: Option<&Path>) -> String {
   <Triggers>
     <TimeTrigger>
       <Repetition>
-        <Interval>PT1H</Interval>
+        <Interval>{interval}</Interval>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
       <StartBoundary>2026-01-01T00:00:00</StartBoundary>
@@ -227,12 +251,24 @@ pub fn schtasks_xml(exe: &Path, config: Option<&Path>) -> String {
     )
 }
 
+pub const MOVE_TO_APPLICATIONS: &str = "Move Vairë to Applications, then open it again.";
+
+/// True for a macOS app run from somewhere that goes away: a mounted disk image (`/Volumes/`)
+/// or Gatekeeper's randomized read-only copy (App Translocation). A schedule must not point there.
+pub fn ephemeral_app_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with("/Volumes/") || s.contains("/AppTranslocation/")
+}
+
 /// The `vaire` executable inside the installed Vaire.app. EventKit calendar permission is
 /// granted to the signed bundle, so the schedule must run the bundle's binary.
 pub fn resolve_app_exe(current: &Path, home: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Result<PathBuf> {
     let comps: Vec<_> = current.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let in_bundle = comps.windows(3).any(|w| w[0].ends_with(".app") && w[1] == "Contents" && w[2] == "MacOS");
     if in_bundle {
+        if ephemeral_app_path(current) {
+            bail!(MOVE_TO_APPLICATIONS);
+        }
         return Ok(current.to_path_buf());
     }
     let mut candidates = vec![PathBuf::from("/Applications/Vaire.app/Contents/MacOS/vaire")];
@@ -361,19 +397,15 @@ fn install_macos(plan: Option<Plan>) -> Result<()> {
     let agents = plist.parent().expect("plist has a parent");
     std::fs::create_dir_all(agents).with_context(|| format!("cannot create {}", agents.display()))?;
     let path_env = path_env_with(&launchd_path_env(&home), runner_dir(&plan.cfg).as_deref());
-    std::fs::write(&plist, launchd_plist(&exe, &log_dir, &path_env, plan.baked.as_deref()))
+    std::fs::write(&plist, launchd_plist(&exe, &log_dir, &path_env, plan.baked.as_deref(), plan.cfg.schedule.interval_minutes))
         .with_context(|| format!("cannot write {}", plist.display()))?;
     reload_agent(&mut run, &mut std::thread::sleep, &domain, &plist.to_string_lossy())?;
-    println!("installed {} (runs {} sync hourly)", plist.display(), exe.display());
+    println!("installed {} (runs {} sync {})", plist.display(), exe.display(), interval_phrase(plan.cfg.schedule.interval_minutes));
     Ok(())
 }
 
 fn install_linux(plan: Option<Plan>) -> Result<()> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
-    let dir = config.join("systemd/user");
+    let dir = systemd_user_dir()?;
     let (service, timer) = (dir.join("vaire.service"), dir.join("vaire.timer"));
     let Some(plan) = plan else {
         let _ = status("systemctl", &["--user", "disable", "--now", "vaire.timer"]);
@@ -389,7 +421,7 @@ fn install_linux(plan: Option<Plan>) -> Result<()> {
         return Ok(());
     };
     let exe = std::env::current_exe().context("cannot find the running executable")?;
-    let (s, t) = systemd_units(&exe, runner_dir(&plan.cfg).as_deref(), plan.baked.as_deref());
+    let (s, t) = systemd_units(&exe, runner_dir(&plan.cfg).as_deref(), plan.baked.as_deref(), plan.cfg.schedule.interval_minutes);
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     std::fs::write(&service, s).with_context(|| format!("cannot write {}", service.display()))?;
     std::fs::write(&timer, t).with_context(|| format!("cannot write {}", timer.display()))?;
@@ -409,19 +441,183 @@ fn install_windows(plan: Option<Plan>) -> Result<()> {
     // The XML route sets "start when available". schtasks wants UTF-16 with a byte order mark.
     let file = std::env::temp_dir().join("vaire-task.xml");
     let mut bytes = vec![0xFF, 0xFE];
-    bytes.extend(schtasks_xml(&exe, plan.baked.as_deref()).encode_utf16().flat_map(u16::to_le_bytes));
+    bytes.extend(schtasks_xml(&exe, plan.baked.as_deref(), plan.cfg.schedule.interval_minutes).encode_utf16().flat_map(u16::to_le_bytes));
     std::fs::write(&file, bytes).with_context(|| format!("cannot write {}", file.display()))?;
     let xml_ok = status("schtasks", &["/Create", "/TN", TASK_NAME, "/XML", &file.to_string_lossy(), "/F"]).unwrap_or(false);
     let _ = std::fs::remove_file(&file);
     if xml_ok {
-        println!("installed the vaire scheduled task (hourly, starts when available)");
+        println!("installed the vaire scheduled task ({}, starts when available)", interval_phrase(plan.cfg.schedule.interval_minutes));
         return Ok(());
     }
-    let args = schtasks_args(&exe, plan.baked.as_deref());
+    let args = schtasks_args(&exe, plan.baked.as_deref(), plan.cfg.schedule.interval_minutes);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     require("schtasks", &args, "schtasks /Create")?;
-    println!("installed the vaire scheduled task (hourly; could not set start-when-available)");
+    println!("installed the vaire scheduled task ({}; could not set start-when-available)", interval_phrase(plan.cfg.schedule.interval_minutes));
     Ok(())
+}
+
+/// What the installed job runs and how often, as read back from the files or task the
+/// installer wrote. `interval_minutes` is None when the job has no recognisable interval
+/// (a plist from before intervals were configurable, or a hand-edited timer).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct InstalledSchedule {
+    pub program: PathBuf,
+    pub interval_minutes: Option<u32>,
+}
+
+/// Every element that directly holds text, as (name, text) in document order. None when the
+/// XML is malformed. Only used on files we generated, so this is not a general XML reader.
+fn xml_text_elements(xml: &str) -> Option<Vec<(String, String)>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let (mut out, mut cur): (Vec<(String, String)>, Option<(String, String)>) = (Vec::new(), None);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => cur = Some((e.local_name().as_ref().to_string(), String::new())),
+            Event::Text(t) => {
+                if let Some((_, s)) = cur.as_mut() {
+                    s.push_str(&t);
+                }
+            }
+            Event::GeneralRef(r) => {
+                if let Some((_, s)) = cur.as_mut() {
+                    if let Some(c) = r.resolve_char_ref().ok()? {
+                        s.push(c);
+                    } else {
+                        s.push_str(match &*r {
+                            "amp" => "&",
+                            "lt" => "<",
+                            "gt" => ">",
+                            "quot" => "\"",
+                            "apos" => "'",
+                            _ => return None,
+                        });
+                    }
+                }
+            }
+            Event::End(_) => out.extend(cur.take()),
+            Event::Eof => return Some(out),
+            _ => {}
+        }
+    }
+}
+
+/// The text of the first `name` element after the `<key>` called `key`.
+fn plist_value_after<'a>(items: &'a [(String, String)], key: &str, name: &str) -> Option<&'a str> {
+    let at = items.iter().position(|(n, t)| n == "key" && t == key)?;
+    items[at + 1..].iter().find(|(n, _)| n == name).map(|(_, t)| t.as_str())
+}
+
+/// The program and interval of an installed launchd plist: the first `ProgramArguments`
+/// string and `StartInterval` / 60.
+pub fn parse_launchd(xml: &str) -> Option<InstalledSchedule> {
+    let items = xml_text_elements(xml)?;
+    let program = plist_value_after(&items, "ProgramArguments", "string")?;
+    let interval_minutes = plist_value_after(&items, "StartInterval", "integer").and_then(|s| s.trim().parse::<u32>().ok()).map(|secs| secs / 60);
+    Some(InstalledSchedule { program: PathBuf::from(program), interval_minutes })
+}
+
+/// The first word of an `ExecStart` value, undoing `systemd_quote` (and the `%%` escape).
+fn systemd_first_word(value: &str) -> Option<String> {
+    let value = value.trim_start();
+    let mut chars = value.chars().peekable();
+    let mut word = String::new();
+    if chars.peek() == Some(&'"') {
+        chars.next();
+        loop {
+            match chars.next()? {
+                '"' => return Some(word),
+                '\\' => word.push(chars.next()?),
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    word.push('%');
+                }
+                c => word.push(c),
+            }
+        }
+    }
+    for c in chars {
+        if c.is_whitespace() {
+            break;
+        }
+        word.push(c);
+    }
+    Some(word).filter(|w| !w.is_empty())
+}
+
+/// The reverse of the `OnCalendar` map in `systemd_units`.
+fn interval_from_on_calendar(value: &str) -> Option<u32> {
+    match value.trim() {
+        "*:0/15" => Some(15),
+        "*:0/30" => Some(30),
+        "hourly" => Some(60),
+        "0/2:00" => Some(120),
+        "0/4:00" => Some(240),
+        _ => None,
+    }
+}
+
+/// The program from the service unit's `ExecStart` and the interval from the timer's `OnCalendar`.
+pub fn parse_systemd(service: &str, timer: &str) -> Option<InstalledSchedule> {
+    let exec = service.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let program = PathBuf::from(systemd_first_word(exec)?);
+    let interval_minutes = timer.lines().find_map(|l| l.strip_prefix("OnCalendar=")).and_then(interval_from_on_calendar);
+    Some(InstalledSchedule { program, interval_minutes })
+}
+
+/// The program from `<Command>` and the interval from the trigger's `<Interval>` (PT15M, PT4H).
+pub fn parse_schtasks_xml(xml: &str) -> Option<InstalledSchedule> {
+    let items = xml_text_elements(xml)?;
+    let text = |name: &str| items.iter().find(|(n, _)| n == name).map(|(_, t)| t.trim());
+    let program = PathBuf::from(text("Command").filter(|c| !c.is_empty())?);
+    let interval_minutes = text("Interval").and_then(|iso| {
+        let n = |suffix: char| iso.strip_prefix("PT")?.strip_suffix(suffix)?.parse::<u32>().ok();
+        n('M').or_else(|| n('H').map(|h| h * 60))
+    });
+    Some(InstalledSchedule { program, interval_minutes })
+}
+
+/// Text from a command's stdout: `schtasks /Query /XML` emits UTF-16 with a byte order mark.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], from: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| from([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// The schedule installed on this machine, or None when there is none or it cannot be read.
+/// Never fails loudly: a missing file, an absent task and an unreadable one all mean None.
+pub fn installed() -> Option<InstalledSchedule> {
+    if cfg!(target_os = "macos") {
+        parse_launchd(&std::fs::read_to_string(plist_path()?).ok()?)
+    } else if cfg!(target_os = "windows") {
+        let out = Command::new("schtasks").args(["/Query", "/TN", TASK_NAME, "/XML"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_schtasks_xml(&decode_text(&out.stdout))
+    } else {
+        let dir = systemd_user_dir().ok()?;
+        let service = std::fs::read_to_string(dir.join("vaire.service")).ok()?;
+        // A missing timer still shows the program; the interval is then unknown.
+        let timer = std::fs::read_to_string(dir.join("vaire.timer")).unwrap_or_default();
+        parse_systemd(&service, &timer)
+    }
+}
+
+/// `$XDG_CONFIG_HOME/systemd/user`, else `~/.config/systemd/user`.
+fn systemd_user_dir() -> Result<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map_or_else(|| home().map(|h| h.join(".config")), Ok)?;
+    Ok(config.join("systemd/user"))
 }
 
 #[cfg(test)]
@@ -443,7 +639,7 @@ mod tests {
     #[test]
     fn launchd_plist_contents() {
         let exe = Path::new("/Applications/Vaire.app/Contents/MacOS/vaire");
-        let xml = launchd_plist(exe, Path::new("/Users/k/Library/Logs/vaire"), "/usr/bin:/bin", None);
+        let xml = launchd_plist(exe, Path::new("/Users/k/Library/Logs/vaire"), "/usr/bin:/bin", None, 60);
         well_formed(&xml);
         assert!(xml.contains("<key>Label</key>\n    <string>com.ignotietquasiocculti.vaire</string>"), "{xml}");
         assert!(xml.contains(
@@ -458,7 +654,7 @@ mod tests {
 
     #[test]
     fn launchd_plist_escapes_paths() {
-        let xml = launchd_plist(Path::new("/A&B/<x>/vaire"), Path::new("/l"), "/p", None);
+        let xml = launchd_plist(Path::new("/A&B/<x>/vaire"), Path::new("/l"), "/p", None, 60);
         well_formed(&xml);
         assert!(xml.contains("/A&amp;B/&lt;x&gt;/vaire"), "{xml}");
     }
@@ -474,7 +670,7 @@ mod tests {
 
     #[test]
     fn systemd_units_contents() {
-        let (service, timer) = systemd_units(Path::new("/home/k/bin/vaire"), None, None);
+        let (service, timer) = systemd_units(Path::new("/home/k/bin/vaire"), None, None, 60);
         assert!(service.contains("[Service]\nType=oneshot\n"), "{service}");
         assert!(service.contains("ExecStart=\"/home/k/bin/vaire\" sync\n"), "{service}");
         assert!(service.contains("Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"), "{service}");
@@ -485,22 +681,64 @@ mod tests {
 
     #[test]
     fn systemd_units_quote_odd_paths() {
-        let (service, _) = systemd_units(Path::new("/home/k/my \"bin\"/vaire"), None, None);
+        let (service, _) = systemd_units(Path::new("/home/k/my \"bin\"/vaire"), None, None, 60);
         assert!(service.contains("ExecStart=\"/home/k/my \\\"bin\\\"/vaire\" sync\n"), "{service}");
     }
 
     #[test]
     fn schtasks_args() {
-        let a = super::schtasks_args(Path::new(r"C:\Program Files\Vaire\vaire.exe"), None);
+        let a = super::schtasks_args(Path::new(r"C:\Program Files\Vaire\vaire.exe"), None, 60);
         assert_eq!(
             a,
             ["/Create", "/SC", "HOURLY", "/TN", "vaire", "/TR", r#""C:\Program Files\Vaire\vaire.exe" sync"#, "/F"]
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn launchd_interval_15() {
+        let xml = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", None, 15);
+        well_formed(&xml);
+        assert!(xml.contains("<key>StartInterval</key>\n    <integer>900</integer>"), "{xml}");
+    }
+
+    #[test]
+    fn systemd_interval_mapping() {
+        let timer = |m| systemd_units(Path::new("/v"), None, None, m).1;
+        for (m, cal) in [(15, "*:0/15"), (30, "*:0/30"), (60, "hourly"), (120, "0/2:00"), (240, "0/4:00")] {
+            let t = timer(m);
+            assert!(t.contains(&format!("[Timer]\nOnCalendar={cal}\nPersistent=true\n")), "{m}: {t}");
+        }
+        assert!(timer(15).contains("Description=Run the Vairë meeting notes sync every 15 minutes\n"));
+        assert!(timer(60).contains("Description=Run the Vairë meeting notes sync hourly\n"));
+    }
+
+    #[test]
+    fn schtasks_interval_mapping() {
+        let exe = Path::new(r"C:\V\vaire.exe");
+        for (m, iso) in [(15, "PT15M"), (30, "PT30M"), (60, "PT1H"), (120, "PT2H"), (240, "PT4H")] {
+            let xml = schtasks_xml(exe, None, m);
+            assert!(xml.contains(&format!("<Interval>{iso}</Interval>")), "{m}: {xml}");
+        }
+        let a = super::schtasks_args(exe, None, 15);
+        assert_eq!(&a[1..5], ["/SC", "MINUTE", "/MO", "15"]);
+        let a = super::schtasks_args(exe, None, 60);
+        assert_eq!(&a[1..3], ["/SC", "HOURLY"]);
+        assert!(!a.contains(&"/MO".to_string()));
+        let a = super::schtasks_args(exe, None, 240);
+        assert_eq!(&a[1..5], ["/SC", "HOURLY", "/MO", "4"]);
+    }
+
+    #[test]
+    fn interval_phrase() {
+        assert_eq!(super::interval_phrase(60), "hourly");
+        assert_eq!(super::interval_phrase(15), "every 15 minutes");
+        assert_eq!(super::interval_phrase(120), "every 120 minutes");
+    }
+
     #[test]
     fn schtasks_xml_starts_when_available() {
-        let xml = schtasks_xml(Path::new(r"C:\Program Files\Vaire\vaire.exe"), None);
+        let xml = schtasks_xml(Path::new(r"C:\Program Files\Vaire\vaire.exe"), None, 60);
         well_formed(&xml);
         assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(xml.contains("<Interval>PT1H</Interval>"));
@@ -529,6 +767,22 @@ mod tests {
     }
 
     #[test]
+    fn app_exe_on_a_disk_image_or_translocated_is_refused() {
+        for cur in [
+            "/Volumes/Vaire/Vaire.app/Contents/MacOS/vaire",
+            "/private/var/folders/xy/T/AppTranslocation/0A1B/d/Vaire.app/Contents/MacOS/vaire",
+        ] {
+            assert!(ephemeral_app_path(Path::new(cur)), "{cur}");
+            let e = resolve_app_exe(Path::new(cur), Some(Path::new("/Users/k")), &|_| true).unwrap_err().to_string();
+            assert_eq!(e, MOVE_TO_APPLICATIONS);
+        }
+        assert_eq!(MOVE_TO_APPLICATIONS, "Move Vairë to Applications, then open it again.");
+        for cur in ["/Applications/Vaire.app/Contents/MacOS/vaire", "/Users/k/Volumes/Vaire.app/Contents/MacOS/vaire"] {
+            assert!(!ephemeral_app_path(Path::new(cur)), "{cur}");
+        }
+    }
+
+    #[test]
     fn app_exe_missing_says_how_to_build_it() {
         let cur = Path::new("/Users/k/src/vaire/target/release/vaire");
         let e = resolve_app_exe(cur, Some(Path::new("/Users/k")), &|_| false).unwrap_err().to_string();
@@ -537,7 +791,7 @@ mod tests {
 
     #[test]
     fn systemd_path_gets_the_runner_dir_first() {
-        let (service, _) = systemd_units(Path::new("/v"), Some(Path::new("/home/k/.nvm/bin")), None);
+        let (service, _) = systemd_units(Path::new("/v"), Some(Path::new("/home/k/.nvm/bin")), None, 60);
         assert!(service.contains("Environment=PATH=/home/k/.nvm/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"), "{service}");
     }
 
@@ -578,7 +832,7 @@ mod tests {
 
     #[test]
     fn plist_path_round_trips() {
-        let xml = launchd_plist(Path::new("/e"), Path::new("/l"), "/a&b:/c", None);
+        let xml = launchd_plist(Path::new("/e"), Path::new("/l"), "/a&b:/c", None, 60);
         assert_eq!(plist_path_env(&xml).as_deref(), Some("/a&b:/c"));
         assert_eq!(plist_path_env("<plist/>"), None);
     }
@@ -679,20 +933,20 @@ mod tests {
 
     #[test]
     fn plist_bakes_the_config_path_as_separate_arguments() {
-        let xml = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", Some(Path::new("/Users/k/My Notes/c&d.toml")));
+        let xml = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", Some(Path::new("/Users/k/My Notes/c&d.toml")), 60);
         well_formed(&xml);
         assert!(xml.contains(
             "<string>/A/vaire</string>\n        <string>sync</string>\n        <string>--config</string>\n        <string>/Users/k/My Notes/c&amp;d.toml</string>\n    </array>"
         ), "{xml}");
-        let plain = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", None);
+        let plain = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", None, 60);
         assert!(!plain.contains("--config"));
     }
 
     #[test]
     fn systemd_bakes_the_quoted_config_path() {
-        let (service, _) = systemd_units(Path::new("/home/k/vaire"), None, Some(Path::new("/home/k/my notes/c.toml")));
+        let (service, _) = systemd_units(Path::new("/home/k/vaire"), None, Some(Path::new("/home/k/my notes/c.toml")), 60);
         assert!(service.contains("ExecStart=\"/home/k/vaire\" sync --config \"/home/k/my notes/c.toml\"\n"), "{service}");
-        let (plain, _) = systemd_units(Path::new("/home/k/vaire"), None, None);
+        let (plain, _) = systemd_units(Path::new("/home/k/vaire"), None, None, 60);
         assert!(plain.contains("ExecStart=\"/home/k/vaire\" sync\n"));
     }
 
@@ -700,12 +954,12 @@ mod tests {
     fn schtasks_bake_the_quoted_config_path() {
         let exe = Path::new(r"C:\Program Files\Vaire\vaire.exe");
         let cfg = Path::new(r"C:\Users\K K\AppData\Roaming\vaire\c.toml");
-        let a = super::schtasks_args(exe, Some(cfg));
+        let a = super::schtasks_args(exe, Some(cfg), 60);
         assert_eq!(a[6], r#""C:\Program Files\Vaire\vaire.exe" sync --config "C:\Users\K K\AppData\Roaming\vaire\c.toml""#);
-        let xml = schtasks_xml(exe, Some(cfg));
+        let xml = schtasks_xml(exe, Some(cfg), 60);
         well_formed(&xml);
         assert!(xml.contains(r#"<Arguments>sync --config "C:\Users\K K\AppData\Roaming\vaire\c.toml"</Arguments>"#), "{xml}");
-        assert!(schtasks_xml(exe, None).contains("<Arguments>sync</Arguments>"));
+        assert!(schtasks_xml(exe, None, 60).contains("<Arguments>sync</Arguments>"));
     }
 
     fn valid_config(dir: &Path) -> PathBuf {
@@ -747,5 +1001,81 @@ mod tests {
     fn explicit_config_is_made_absolute() {
         let abs = absolute_config(Path::new("rel/c.toml")).unwrap();
         assert!(abs.is_absolute() && abs.ends_with("rel/c.toml"));
+    }
+
+    // ---- reading the installed schedule back
+
+    #[test]
+    fn parse_launchd_round_trips_the_generator() {
+        let exe = Path::new("/Users/sonia/My Apps & Tools/vaire");
+        for m in [15, 240] {
+            let xml = launchd_plist(exe, Path::new("/l"), "/p", Some(Path::new("/Users/sonia/c&d.toml")), m);
+            assert_eq!(parse_launchd(&xml), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: Some(m) }), "{m}");
+        }
+    }
+
+    #[test]
+    fn parse_launchd_legacy_plist_has_no_interval() {
+        let xml = launchd_plist(Path::new("/A/vaire"), Path::new("/l"), "/p", None, 60)
+            .replace("    <key>StartInterval</key>\n    <integer>3600</integer>\n", "");
+        assert!(!xml.contains("StartInterval"));
+        assert_eq!(parse_launchd(&xml), Some(InstalledSchedule { program: PathBuf::from("/A/vaire"), interval_minutes: None }));
+    }
+
+    #[test]
+    fn parse_systemd_round_trips_the_generator() {
+        let exe = Path::new("/Users/sonia/My Apps & Tools/vaire");
+        for m in [15, 30, 60, 120, 240] {
+            let (service, timer) = systemd_units(exe, None, Some(Path::new("/home/s/c.toml")), m);
+            assert_eq!(parse_systemd(&service, &timer), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: Some(m) }), "{m}");
+        }
+        // Quotes, backslashes and percent signs survive the unquoting.
+        let odd = Path::new("/home/k/my \"bin\"/50% \\ vaire");
+        let (service, timer) = systemd_units(odd, None, None, 60);
+        assert_eq!(parse_systemd(&service, &timer).unwrap().program, odd);
+        // An OnCalendar we did not write: program known, interval unknown.
+        let (service, _) = systemd_units(exe, None, None, 60);
+        let timer = "[Timer]\nOnCalendar=*-*-* 03:00:00\n";
+        assert_eq!(parse_systemd(&service, timer), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: None }));
+    }
+
+    #[test]
+    fn parse_schtasks_round_trips_the_generator() {
+        let exe = Path::new(r"C:\Program Files\Vaire & Co\vaire.exe");
+        for m in [15, 240] {
+            let xml = schtasks_xml(exe, Some(Path::new(r"C:\Users\K K\c.toml")), m);
+            assert_eq!(parse_schtasks_xml(&xml), Some(InstalledSchedule { program: exe.to_path_buf(), interval_minutes: Some(m) }), "{m}");
+        }
+        for (m, iso) in [(30, "PT30M"), (60, "PT1H"), (120, "PT2H")] {
+            assert_eq!(parse_schtasks_xml(&schtasks_xml(exe, None, m)).unwrap().interval_minutes, Some(m), "{iso}");
+        }
+    }
+
+    #[test]
+    fn parsers_return_none_for_garbage() {
+        assert_eq!(parse_launchd("not xml at all"), None);
+        assert_eq!(parse_launchd("<plist><dict></dict></plist>"), None);
+        assert_eq!(parse_systemd("garbage", "garbage"), None);
+        assert_eq!(parse_schtasks_xml("garbage"), None);
+        assert_eq!(parse_schtasks_xml("<Task></Task>"), None);
+    }
+
+    #[test]
+    fn schtasks_output_is_decoded_from_utf16_or_utf8() {
+        let text = "<Command>C:\\Vairë\\vaire.exe</Command>";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode_text(&le), text);
+        assert_eq!(decode_text(&be), text);
+        assert_eq!(decode_text(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn installed_serializes_and_deserializes() {
+        let s = InstalledSchedule { program: PathBuf::from("/v"), interval_minutes: Some(30) };
+        let back: InstalledSchedule = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
     }
 }

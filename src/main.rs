@@ -4,10 +4,12 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   vaire sync [--backfill-batches N] [--config PATH]
   vaire auth granola
-  vaire auth google [--config PATH]
+  vaire auth google [--config PATH] [--client-file PATH]
+  vaire auth calendar
   vaire auth anthropic
   vaire auth anthropic --remove
-  vaire doctor [--config PATH]
+  vaire doctor [--json] [--config PATH]
+  vaire status [--json] [--config PATH]
   vaire init [--config PATH] [--force]
   vaire install-schedule [--config PATH] [--uninstall]
   vaire --version";
@@ -23,12 +25,14 @@ async fn main() -> ExitCode {
         }
         ["sync", rest @ ..] => return sync(rest).await,
         ["doctor", rest @ ..] => return doctor(rest).await,
+        ["status", rest @ ..] => return status(rest),
         ["init", rest @ ..] => return init(rest),
         ["auth", "granola"] => auth_granola().await,
         ["auth", "anthropic"] => auth_anthropic(false),
         ["auth", "anthropic", "--remove"] => auth_anthropic(true),
-        ["auth", "google", rest @ ..] => match config_flag(rest) {
-            Some(config) => auth_google(config).await,
+        ["auth", "calendar"] => return auth_calendar(),
+        ["auth", "google", rest @ ..] => match google_flags(rest) {
+            Some((config, client_file)) => auth_google(config, client_file).await,
             None => return usage(),
         },
         ["install-schedule", rest @ ..] => match install_schedule_flags(rest) {
@@ -58,13 +62,18 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Parses `[--config PATH]`. `Some(None)` is no flag, `None` is bad arguments.
-fn config_flag(args: &[&str]) -> Option<Option<PathBuf>> {
-    match args {
-        [] => Some(None),
-        ["--config", p] => Some(Some(PathBuf::from(p))),
-        _ => None,
+/// Parses `[--config PATH] [--client-file PATH]` in any order.
+fn google_flags(args: &[&str]) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+    let (mut config, mut client_file) = (None, None);
+    let mut it = args.iter();
+    while let Some(&a) = it.next() {
+        match a {
+            "--config" if config.is_none() => config = Some(PathBuf::from(it.next()?)),
+            "--client-file" if client_file.is_none() => client_file = Some(PathBuf::from(it.next()?)),
+            _ => return None,
+        }
     }
+    Some((config, client_file))
 }
 
 /// Parses `[--config PATH] [--uninstall]` in any order.
@@ -102,6 +111,7 @@ async fn sync(args: &[&str]) -> ExitCode {
         }
     }
     let _log_guard = vaire::logging::init();
+    let started = chrono::Local::now().fixed_offset();
     let run = async {
         let path = resolve_config(config)?;
         let cfg = vaire::config::load_config(&path)?;
@@ -115,6 +125,7 @@ async fn sync(args: &[&str]) -> ExitCode {
     match run.await {
         Ok(report) => {
             log_report(&report);
+            write_status(&state_dir, &vaire::status::from_report(&report, started, chrono::Local::now().fixed_offset()));
             notify(&vaire::notify::conditions_in_report(&report), &state_dir, now);
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
             ExitCode::SUCCESS
@@ -122,6 +133,7 @@ async fn sync(args: &[&str]) -> ExitCode {
         Err(e) => {
             let text = format!("{e:#}");
             tracing::error!(error = %text, "sync failed");
+            write_status(&state_dir, &vaire::status::from_fatal(&text, started, chrono::Local::now().fixed_offset()));
             notify(&vaire::notify::fatal_conditions(&text), &state_dir, now);
             eprintln!("error: {text}");
             ExitCode::FAILURE
@@ -129,8 +141,16 @@ async fn sync(args: &[&str]) -> ExitCode {
     }
 }
 
+/// A write failure is logged and does not change the exit code.
+fn write_status(state_dir: &std::path::Path, run: &vaire::status::LastRun) {
+    if let Err(e) = vaire::status::write_last_run(state_dir, run) {
+        tracing::warn!(error = %format!("{e:#}"), "could not write last-run.json");
+    }
+}
+
 fn notify(conds: &[vaire::notify::Condition], state_dir: &std::path::Path, now: chrono::DateTime<chrono::FixedOffset>) {
-    vaire::notify::notify_due(conds, state_dir, now, &mut vaire::notify::desktop);
+    let menu_app = std::env::current_exe().is_ok_and(|exe| vaire::notify::runs_from_menu_app(&exe, &|p| p.is_file()));
+    vaire::notify::notify_due(conds, state_dir, now, menu_app, &mut vaire::notify::desktop);
 }
 
 /// Counts, keys, source names and content-free errors only.
@@ -163,8 +183,58 @@ fn log_report(r: &vaire::sync::RunReport) {
     }
 }
 
+/// Parses `[--json] [--config PATH]` in any order.
+fn json_config_flags(args: &[&str]) -> Option<(bool, Option<PathBuf>)> {
+    let (mut json, mut config) = (false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--json" => json = true,
+            "--config" => config = Some(PathBuf::from(it.next()?)),
+            _ => return None,
+        }
+    }
+    Some((json, config))
+}
+
+/// `vaire status`: config health, last run, running marker and schedule. Exits 0 even when the
+/// config does not load.
+fn status(args: &[&str]) -> ExitCode {
+    let Some((json, config)) = json_config_flags(args) else { return usage() };
+    let now = chrono::Local::now().fixed_offset();
+    let r = vaire::status::status_report(config.as_deref(), &vaire::sync::default_state_dir(), vaire::schedule::installed(), now);
+    if json {
+        match serde_json::to_string_pretty(&r) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let path = r.config_path.as_ref().map_or("(none)".to_string(), |p| p.display().to_string());
+    match &r.config_error {
+        None => println!("config: {path} (ok)"),
+        Some(e) => println!("config: {path} (error: {e})"),
+    }
+    match &r.last_run {
+        Some(l) => println!("last sync: {} {:?}, {} written", l.finished_at.to_rfc3339(), l.outcome, l.written),
+        None => println!("last sync: never"),
+    }
+    println!("syncing: {}", if r.running_since.is_some() { "yes" } else { "no" });
+    match &r.schedule {
+        Some(s) => match s.interval_minutes {
+            Some(n) => println!("schedule: every {n} minutes, runs {}", s.program.display()),
+            None => println!("schedule: installed, runs {}", s.program.display()),
+        },
+        None => println!("schedule: not installed"),
+    }
+    ExitCode::SUCCESS
+}
+
 async fn doctor(args: &[&str]) -> ExitCode {
-    let Some(config) = config_flag(args) else { return usage() };
+    let Some((json, config)) = json_config_flags(args) else { return usage() };
     let path = match resolve_config(config) {
         Ok(p) => p,
         Err(e) => {
@@ -175,7 +245,14 @@ async fn doctor(args: &[&str]) -> ExitCode {
     let mut failed = false;
     vaire::doctor::run(&path, &mut |c| {
         failed |= c.level == vaire::doctor::Level::Fail;
-        println!("{c}");
+        if json {
+            match serde_json::to_string(&c) {
+                Ok(s) => println!("{s}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+        } else {
+            println!("{c}");
+        }
     })
     .await;
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
@@ -215,7 +292,29 @@ async fn auth_granola() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn auth_google(config: Option<PathBuf>) -> anyhow::Result<()> {
+/// Asks for calendar access on macOS (the program that reads the calendar on schedule is the one
+/// that asks). Touches neither the keychain nor the config.
+fn auth_calendar() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        match vaire::calendar::eventkit::request_access_blocking() {
+            Ok(true) => println!("Calendar: access granted"),
+            Ok(false) => {
+                println!("Calendar: access denied — allow Vairë in System Settings → Privacy & Security → Calendars");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    println!("Calendar: no permission needed on this system");
+    ExitCode::SUCCESS
+}
+
+async fn auth_google(config: Option<PathBuf>, client_file: Option<PathBuf>) -> anyhow::Result<()> {
     // The config is optional here: with none, the default client file location is used.
     let from_config = match config.or_else(vaire::config::default_config_path) {
         Some(p) if p.exists() => vaire::config::load_config(&p)?.google.client_file,
@@ -224,6 +323,9 @@ async fn auth_google(config: Option<PathBuf>) -> anyhow::Result<()> {
     let file = from_config
         .or_else(vaire::auth::google::default_client_file)
         .ok_or_else(|| anyhow::anyhow!("no Google client file location; set google.client_file in the config"))?;
+    if let Some(src) = client_file {
+        vaire::auth::google::install_client_file(&src, &file)?;
+    }
     vaire::auth::google::sign_in(&file).await?;
     println!("Google: signed in");
     Ok(())

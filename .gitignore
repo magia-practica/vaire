@@ -10,3 +10,11 @@ __pycache__/
 *.certSigningRequest
 *.mobileprovision
 *.keychain-db
+
+# Menu-bar app build outputs
+app/binaries/
+app/ui/node_modules/
+app/ui/dist/
+
+# Tauri-generated capability schemas
+app/gen/

@@ -819,6 +819,9 @@ pub async fn run(cfg: &Config, deps: Deps, now: DateTime<FixedOffset>, backfill_
         Err(e) => return Err(e).with_context(|| format!("cannot lock {}", lock_path.display())),
     };
 
+    // Only the lock holder writes the marker, so the menu never shows a skipped run as syncing.
+    let _running = crate::status::mark_running(&deps.state_dir, now)?;
+
     // Reported once per run, not per meeting. Not a degraded run.
     if let Some(msg) = &deps.extraction_blocked {
         report.errors.push(msg.clone());

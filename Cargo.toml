@@ -1,3 +1,9 @@
+[workspace]
+members = [".", "app"]
+# `cargo test`/`cargo build` at the root act on the CLI only; use `-p vaire-menubar` for the app.
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "vaire"
 version = "0.1.0"

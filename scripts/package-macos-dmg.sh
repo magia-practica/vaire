@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages target/Vaire.app (from scripts/build-macos-app.sh) into target/Vaire-<version>.dmg.
+# Packages target/Vaire.app (menu-bar app plus CLI sidecar, from scripts/build-macos-app.sh) into target/Vaire-<version>.dmg.
 #
 # With notary credentials set, it also notarizes and staples both the app and the dmg,
 # so Gatekeeper accepts them offline:

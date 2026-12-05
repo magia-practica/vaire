@@ -5,6 +5,9 @@ name: build
 # notarization before a release. A run without a tag uploads nothing.
 # Pull requests do not run it.
 #
+# Windows and Linux x86_64 also build the menu-bar app's installers (.msi, .deb,
+# .AppImage) around the CLI they just built. aarch64 Linux stays CLI-only.
+#
 # Runners: the magia-practica self-hosted machines, as in nodimargo. The Mac
 # builds both macOS architectures, the Linux x86_64 box builds both Linux
 # targets, and the Windows box builds Windows. The upload job is GitHub-hosted.
@@ -34,10 +37,12 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: [self-hosted, Linux, X64]
+            gui: true                              # also .deb and .AppImage
           - target: aarch64-unknown-linux-gnu
             runner: [self-hosted, Linux, X64]      # cross-compile + QEMU smoke test
           - target: x86_64-pc-windows-msvc
             runner: [self-hosted, Windows, X64]
+            gui: true                              # also .msi
     defaults:
       run:
         shell: bash
@@ -91,6 +96,49 @@ jobs:
             echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
           } >> "$GITHUB_ENV"
 
+      # Tauri's Linux build needs WebKitGTK and the tray library. Both Linux
+      # targets share one machine, so apt waits for the other job's dpkg lock.
+      - name: Install the Linux GUI libraries
+        if: matrix.gui && runner.os == 'Linux'
+        run: |
+          pkgs="libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev"
+          # shellcheck disable=SC2086 # one word per package
+          if ! dpkg -s $pkgs >/dev/null 2>&1; then
+            if ! sudo -n true 2>/dev/null; then
+              echo "::error::The Linux GUI libraries are missing and this runner has no passwordless sudo. Install them once on the runner: sudo apt-get install -y $pkgs"
+              exit 1
+            fi
+            sudo apt-get -o DPkg::Lock::Timeout=600 update
+            # shellcheck disable=SC2086
+            sudo apt-get -o DPkg::Lock::Timeout=600 install -y $pkgs
+          fi
+
+      # Tauri's beforeBuildCommand (`npm run build`) builds the UI in app/ui.
+      - uses: actions/setup-node@v6
+        if: matrix.gui
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - name: Install the UI dependencies
+        if: matrix.gui
+        run: npm ci --prefix app/ui
+
+      - name: Cache the Tauri CLI
+        if: matrix.gui
+        id: tauri-cli-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cargo/bin/cargo-tauri.exe
+          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install the Tauri CLI
+        if: matrix.gui && steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --locked --version "^2"
+
       - name: Build
         run: cargo build --release --locked --target "$TARGET"
 
@@ -105,6 +153,74 @@ jobs:
           echo "$out"
           want="vaire $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "$out" = "$want" ] || { echo "::error::expected '$want'"; exit 1; }
+
+      # The installers carry the root crate's version (release-please bumps it),
+      # so the names and the embedded version always match the release. The
+      # file-name globs below include the version: a mismatch finds nothing
+      # and fails the step.
+      - name: Build the installers
+        if: matrix.gui
+        env:
+          # linuxdeploy is itself an AppImage; run it extracted, without FUSE.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          app_version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
+          if [ -z "$version" ] || [ "$version" != "$app_version" ]; then
+            echo "::error::version drift: Cargo.toml is '$version', app/Cargo.toml is '$app_version'"
+            exit 1
+          fi
+          case "$TARGET" in *windows*) bundles=msi ;; *) bundles=deb,appimage ;; esac
+          scripts/stage-sidecar.sh "$TARGET"
+          # Ubuntu 25.10+ ships uutils coreutils, whose `cp --archive --parents`
+          # breaks linuxdeploy's gtk plugin ("X and X are the same file").
+          # The GNU tools stay installed as gnucp and friends; put them first.
+          if [ -x /usr/bin/gnucp ]; then
+            shim="$RUNNER_TEMP/gnu-coreutils"
+            mkdir -p "$shim"
+            for t in cp mv ln mkdir rm chmod realpath readlink install cat ls; do
+              if [ -x "/usr/bin/gnu$t" ]; then ln -sf "/usr/bin/gnu$t" "$shim/$t"; fi
+            done
+            export PATH="$shim:$PATH"
+          fi
+          # Self-hosted runners keep target/; start each AppImage from an empty AppDir.
+          rm -rf "target/$TARGET/release/bundle/appimage"
+          (cd app && cargo tauri build --verbose --target "$TARGET" --bundles "$bundles" \
+            --config "{\"version\":\"$version\"}" -- --locked)
+          b="target/$TARGET/release/bundle"
+          out=dist/installers
+          mkdir -p "$out"
+          pick() { # dir glob dest
+            local f
+            mapfile -t f < <(compgen -G "$b/$1/$2" || true)
+            [ "${#f[@]}" -eq 1 ] || { echo "::error::expected one $b/$1/$2, found ${#f[@]}"; exit 1; }
+            cp "${f[0]}" "$out/$3"
+          }
+          case "$TARGET" in
+            *windows*)
+              pick msi "*_${version}_x64_*.msi" "Vaire-${version}-x64.msi"
+              ;;
+            *)
+              pick deb "*_${version}_amd64.deb" "vaire_${version}_amd64.deb"
+              pick appimage "*_${version}_amd64.AppImage" "Vaire-${version}-x86_64.AppImage"
+              # The CLI beside the app, as the program the schedule and the app run.
+              listing="$(dpkg-deb -c "$out/vaire_${version}_amd64.deb")"
+              for bin in vaire vaire-menubar; do
+                grep -Eq " (\./)?usr/bin/$bin\$" <<<"$listing" || {
+                  echo "::error::the .deb does not install /usr/bin/$bin"
+                  grep -E 'usr/bin' <<<"$listing" || echo "(no usr/bin entries)"
+                  exit 1
+                }
+              done
+              ;;
+          esac
+          cd "$out"
+          for f in *; do
+            if command -v sha256sum >/dev/null; then sha256sum "$f" > "$f.sha256"; else shasum -a 256 "$f" > "$f.sha256"; fi
+          done
+          ls -la
 
       - name: Package
         if: inputs.tag != ''
@@ -146,6 +262,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Keep the installers for the upload job
+        if: inputs.tag != '' && matrix.gui
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-installers-${{ matrix.target }}
+          path: dist/installers/*
+          if-no-files-found: error
+          retention-days: 1
+
   macos:
     name: build (macOS universal, signed and notarized)
     runs-on: [self-hosted, macOS, ARM64]
@@ -178,6 +303,27 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
           dirname "$(rustup which --toolchain stable cargo)" >> "$GITHUB_PATH"
+
+      # Tauri's beforeBuildCommand (`npm run build`) builds the UI in app/ui.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - name: Install the UI dependencies
+        run: npm ci --prefix app/ui
+
+      - name: Cache the Tauri CLI
+        id: tauri-cli-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-2-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install the Tauri CLI
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --locked --version "^2"
 
       # A throwaway keychain, deleted (and the runner user's keychain search
       # list put back) at the end of the job, so the certificate never stays
@@ -226,15 +372,19 @@ jobs:
           fi
           echo "VAIRE_SIGN_ID=$id" >> "$GITHUB_ENV"
 
-      - name: Build Vaire.app (Apple silicon + Intel)
-        env:
-          VAIRE_UNIVERSAL: "1"
+      - name: Build Vaire.app (menu-bar app and CLI, Apple silicon + Intel)
         run: scripts/build-macos-app.sh
 
       - name: Smoke test both architectures
         run: |
           set -euo pipefail
-          bin=target/Vaire.app/Contents/MacOS/vaire
+          app=target/Vaire.app/Contents/MacOS
+          bin="$app/vaire"
+          [ -x "$app/vaire-menubar" ] || { echo "::error::$app/vaire-menubar is missing"; exit 1; }
+          for f in vaire vaire-menubar; do
+            archs="$(lipo -archs "$app/$f")"
+            case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "::error::$f is not universal ($archs)"; exit 1 ;; esac
+          done
           want="vaire $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "$(arch -arm64 "$bin" --version)" = "$want" ]
           if arch -x86_64 /usr/bin/true 2>/dev/null; then

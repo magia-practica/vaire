@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
 use crate::calendar::CalendarProvider;
 use crate::config::{CalendarProviderKind, Config, ExtractionMode};
@@ -12,17 +13,19 @@ use crate::git::{Git, RepoKind};
 
 const NET_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Ok,
     Warn,
     Fail,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub level: Level,
     pub name: String,
+    #[serde(rename = "detail")]
     pub text: String,
 }
 
@@ -307,6 +310,17 @@ pub async fn run(config_path: &Path, emit: &mut dyn FnMut(Check)) {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn check_serializes_as_level_name_detail() {
+        let c = Check::warn("yogurt", "not installed");
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"level":"warn","name":"yogurt","detail":"not installed"}"#
+        );
+        let back: Check = serde_json::from_str(r#"{"level":"fail","name":"x","detail":"y"}"#).unwrap();
+        assert_eq!(back, Check::fail("x", "y"));
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let o = Command::new("git")
