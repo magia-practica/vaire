@@ -104,6 +104,10 @@ jobs:
           pkgs="libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev"
           # shellcheck disable=SC2086 # one word per package
           if ! dpkg -s $pkgs >/dev/null 2>&1; then
+            if ! sudo -n true 2>/dev/null; then
+              echo "::error::The Linux GUI libraries are missing and this runner has no passwordless sudo. Install them once on the runner: sudo apt-get install -y $pkgs"
+              exit 1
+            fi
             sudo apt-get -o DPkg::Lock::Timeout=600 update
             # shellcheck disable=SC2086
             sudo apt-get -o DPkg::Lock::Timeout=600 install -y $pkgs
