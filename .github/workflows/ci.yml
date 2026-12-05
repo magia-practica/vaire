@@ -208,8 +208,7 @@ jobs:
           triple="$(rustc -vV | sed -n 's/^host: //p')"
           exe=""
           case "$triple" in *windows*) exe=".exe" ;; esac
-          target_dir="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)"
-          scripts/stage-sidecar.sh "$triple" "$target_dir/debug/vaire$exe"
+          scripts/stage-sidecar.sh "$triple" "${CARGO_TARGET_DIR:-target}/debug/vaire$exe"
 
       - name: Test
         run: cargo test -p vaire-menubar --locked
