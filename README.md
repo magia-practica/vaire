@@ -10,7 +10,7 @@ Download the installer for your system from the [Releases page](https://github.c
 
 | System | File | Install |
 | --- | --- | --- |
-| macOS (Apple silicon and Intel) | `Vaire-<version>.dmg` | Open the disk image and drag Vaire to Applications. The app is signed and notarized. |
+| macOS (Apple silicon and Intel) | `Vaire-v<version>.dmg` | Open the disk image and drag Vaire to Applications. The app is signed and notarized. |
 | Windows (64-bit) | `Vaire-<version>-x64.msi` | Double-click it. |
 | Debian and Ubuntu (64-bit) | `vaire_<version>_amd64.deb` | `sudo apt install ./vaire_<version>_amd64.deb` |
 | Other Linux (64-bit) | `Vaire-<version>-x86_64.AppImage` | `chmod +x Vaire-<version>-x86_64.AppImage`, then run it. |
@@ -371,8 +371,8 @@ Releases work the way they do in nodimargo, using [release-please](https://githu
 1. Write commit messages (or squash-merge pull request titles) as [conventional commits](https://www.conventionalcommits.org/). `fix: ...` makes a patch release and `feat: ...` a minor one. While the version is below 1.0, a breaking change (`feat!: ...`) also makes a minor release. Other prefixes such as `docs:`, `chore:` and `ci:` don't trigger a release on their own.
 2. Each merge to `main` updates an open pull request named `chore(main): release X.Y.Z`. It bumps the version in `Cargo.toml`, `app/Cargo.toml` and `Cargo.lock` and adds the changes to `CHANGELOG.md`.
 3. Merging that pull request creates the `vX.Y.Z` tag and GitHub release. `build.yml` then builds every platform on the self-hosted runners and attaches the files, each with a `.sha256` file:
-   - a signed, notarized and stapled `Vaire-X.Y.Z.dmg` for macOS (Apple silicon and Intel in one)
-   - a `.zip` for Windows and `.tar.gz` files for Linux on x86_64 and ARM, each holding only the `vaire` command-line program
+   - a signed, notarized and stapled `Vaire-vX.Y.Z.dmg` for macOS (Apple silicon and Intel in one)
+   - a `.zip` for Windows and `.tar.gz` files for Linux on x86_64 and ARM, each holding the `vaire` command-line program and `README.md`
    - `Vaire-X.Y.Z-x64.msi` for Windows, and `vaire_X.Y.Z_amd64.deb` and `Vaire-X.Y.Z-x86_64.AppImage` for Linux x86_64, each carrying the menu-bar app and `vaire`
 
 To check the builds, signing and notarization without releasing anything, run the `build` workflow by hand from the Actions tab. To rebuild the files of an existing release, run the `release` workflow by hand with its tag.
