@@ -18,7 +18,7 @@ use vaire::status::StatusReport;
 use crate::cli::{self, CliOutput, SyncStart};
 use crate::config_edit::{self, ConfigFields};
 use crate::menu::{schedule_mismatch, window_target, MenuModel};
-use crate::{apply_report, config_path, current_model, prefs, recompute_mismatch, refresh, Shared};
+use crate::{apply_report, config_path, current_model, prefs, recompute_schedule, refresh, Shared};
 
 type Sh<'a> = State<'a, Arc<Shared>>;
 
@@ -177,7 +177,7 @@ pub async fn save_config(
         match interval_action(installed, &shared.bundled) {
             IntervalAction::Reinstall => {
                 let out = shared.cli.run_with_config(&["install-schedule"], None)?;
-                recompute_mismatch(&app, &shared);
+                recompute_schedule(&app, &shared);
                 if !out.ok {
                     return Err(anyhow!(
                         "Saved, but the schedule was not updated: {}",
@@ -379,7 +379,7 @@ pub async fn git_kind(path: PathBuf) -> Result<String, String> {
 /// Writes the schedule with this app's bundled program and re-reads it. Blocks.
 pub(crate) fn install_blocking(app: &AppHandle, shared: &Arc<Shared>) -> Result<CliOutput> {
     let out = shared.cli.run_with_config(&["install-schedule"], None)?;
-    recompute_mismatch(app, shared);
+    recompute_schedule(app, shared);
     Ok(out)
 }
 
@@ -408,7 +408,7 @@ pub async fn remove_schedule(app: AppHandle, shared: Sh<'_>) -> Result<CliOutput
             .run_with_config(&["install-schedule", "--uninstall"], None)?;
         // Autostart is this app's own login item; it goes with the schedule.
         let _ = app.autolaunch().disable();
-        recompute_mismatch(&app, &shared);
+        recompute_schedule(&app, &shared);
         Ok(out)
     })
     .await

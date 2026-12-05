@@ -24,12 +24,42 @@ pub struct MenuModel {
 }
 
 pub const MISMATCH_TEXT: &str = "Vairë is syncing with a different copy of the program";
+pub const NOT_SCHEDULED_TEXT: &str = "Vairë is not scheduled to sync";
 pub const ALREADY_SYNCING: &str = "Already syncing";
+
+/// What the installed schedule runs, as far as the app knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleState {
+    /// Not read yet, or there is no working config (setup installs the schedule itself).
+    #[default]
+    Unknown,
+    NotInstalled,
+    /// The schedule runs another copy of `vaire`.
+    OtherCopy,
+    /// The schedule runs this app's bundled `vaire`.
+    ThisCopy,
+}
+
+/// The schedule's state from what `vaire status` reports. A missing schedule only counts once
+/// the config loads, so a person still in setup is not told to turn syncing on.
+pub fn report_schedule_state(
+    config_ok: bool,
+    installed: Option<&std::path::Path>,
+    sidecar: &std::path::Path,
+) -> ScheduleState {
+    match installed {
+        None if config_ok => ScheduleState::NotInstalled,
+        None => ScheduleState::Unknown,
+        Some(p) if schedule_mismatch(Some(p), sidecar) => ScheduleState::OtherCopy,
+        Some(_) => ScheduleState::ThisCopy,
+    }
+}
 
 pub fn menu_model(
     last: Option<&LastRun>,
     running: Option<DateTime<FixedOffset>>,
-    schedule_mismatch: bool,
+    schedule: ScheduleState,
     now: DateTime<FixedOffset>,
 ) -> MenuModel {
     let mut condition_lines: Vec<(String, &'static str)> = last
@@ -41,8 +71,12 @@ pub fn menu_model(
                 .collect()
         })
         .unwrap_or_default();
-    if schedule_mismatch {
-        condition_lines.push((MISMATCH_TEXT.to_string(), "schedule"));
+    match schedule {
+        ScheduleState::OtherCopy => condition_lines.push((MISMATCH_TEXT.to_string(), "schedule")),
+        ScheduleState::NotInstalled => {
+            condition_lines.push((NOT_SCHEDULED_TEXT.to_string(), "schedule"))
+        }
+        ScheduleState::Unknown | ScheduleState::ThisCopy => {}
     }
     let syncing = running.is_some();
     let status_line = if syncing {
@@ -206,7 +240,7 @@ mod tests {
 
     #[test]
     fn not_synced_yet() {
-        let m = menu_model(None, None, false, at(NOW));
+        let m = menu_model(None, None, ScheduleState::ThisCopy, at(NOW));
         assert_eq!(m.status_line, "Not synced yet");
         assert_eq!(m.icon, Icon::Normal);
         assert!(m.sync_enabled);
@@ -221,7 +255,7 @@ mod tests {
         let m = menu_model(
             Some(&run("2026-12-04T18:03:00+00:00", 30, 4, &[])),
             None,
-            false,
+            ScheduleState::ThisCopy,
             now,
         );
         assert_eq!(m.status_line, "Last sync 10:03 · 34 updated");
@@ -229,7 +263,7 @@ mod tests {
         let m = menu_model(
             Some(&run("2026-12-01T10:03:00-08:00", 1, 0, &[])),
             None,
-            false,
+            ScheduleState::ThisCopy,
             now,
         );
         assert_eq!(m.status_line, "Last sync Tue 10:03 · 1 updated");
@@ -237,7 +271,7 @@ mod tests {
         let m = menu_model(
             Some(&run("2026-11-03T10:03:00-08:00", 0, 0, &[])),
             None,
-            false,
+            ScheduleState::ThisCopy,
             now,
         );
         assert_eq!(m.status_line, "Last sync 3 Nov · 0 updated");
@@ -248,7 +282,7 @@ mod tests {
         let m = menu_model(
             Some(&run("2026-12-04T09:00:00-08:00", 1, 0, &[])),
             Some(at(NOW)),
-            false,
+            ScheduleState::ThisCopy,
             at(NOW),
         );
         assert_eq!(m.status_line, "Syncing…");
@@ -270,7 +304,7 @@ mod tests {
         let m = menu_model(
             Some(&run("2026-12-04T09:00:00-08:00", 0, 0, &keys)),
             None,
-            false,
+            ScheduleState::ThisCopy,
             at(NOW),
         );
         let sections: Vec<&str> = m.condition_lines.iter().map(|(_, s)| *s).collect();
@@ -284,12 +318,54 @@ mod tests {
 
     #[test]
     fn mismatch_adds_warning_and_icon() {
-        let m = menu_model(None, None, true, at(NOW));
+        let m = menu_model(None, None, ScheduleState::OtherCopy, at(NOW));
         assert_eq!(
             m.condition_lines,
             vec![(MISMATCH_TEXT.to_string(), "schedule")]
         );
         assert_eq!(m.icon, Icon::Warning);
+    }
+
+    #[test]
+    fn no_schedule_adds_a_condition_line() {
+        let m = menu_model(None, None, ScheduleState::NotInstalled, at(NOW));
+        assert_eq!(
+            m.condition_lines,
+            vec![(NOT_SCHEDULED_TEXT.to_string(), "schedule")]
+        );
+        assert_eq!(NOT_SCHEDULED_TEXT, "Vairë is not scheduled to sync");
+        assert_eq!(m.icon, Icon::Warning);
+        // Not known yet (no config, or the program did not answer): no line.
+        let m = menu_model(None, None, ScheduleState::Unknown, at(NOW));
+        assert!(m.condition_lines.is_empty());
+        assert_eq!(m.icon, Icon::Normal);
+    }
+
+    #[test]
+    fn schedule_state_from_the_report() {
+        let bundled = std::path::Path::new("/nonexistent/Vaire.app/vaire");
+        let other = std::path::Path::new("/nonexistent/.cargo/bin/vaire");
+        assert_eq!(
+            report_schedule_state(true, None, bundled),
+            ScheduleState::NotInstalled
+        );
+        assert_eq!(
+            report_schedule_state(true, Some(other), bundled),
+            ScheduleState::OtherCopy
+        );
+        assert_eq!(
+            report_schedule_state(true, Some(bundled), bundled),
+            ScheduleState::ThisCopy
+        );
+        // A config that does not load (setup not done yet): not reported as missing.
+        assert_eq!(
+            report_schedule_state(false, None, bundled),
+            ScheduleState::Unknown
+        );
+        assert_eq!(
+            report_schedule_state(false, Some(other), bundled),
+            ScheduleState::OtherCopy
+        );
     }
 
     #[test]
@@ -304,7 +380,7 @@ mod tests {
         );
         assert_eq!(cli.sync_now().unwrap(), SyncStart::AlreadyRunning);
         let running = vaire::status::running_since(dir.path(), now);
-        let m = with_already_syncing(menu_model(None, running, false, now));
+        let m = with_already_syncing(menu_model(None, running, ScheduleState::ThisCopy, now));
         assert_eq!(m.status_line, ALREADY_SYNCING);
         assert!(!m.sync_enabled);
     }
@@ -380,7 +456,7 @@ mod tests {
                 ],
             )),
             None,
-            true,
+            ScheduleState::NotInstalled,
             at(NOW),
         )
         .condition_lines

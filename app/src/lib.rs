@@ -18,8 +18,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::cli::{Cli, SyncStart};
 use crate::menu::{
-    condition_target, keep_already_syncing, menu_model, schedule_mismatch, window_target,
-    with_already_syncing, Icon, MenuModel,
+    condition_target, keep_already_syncing, menu_model, report_schedule_state, schedule_mismatch,
+    window_target, with_already_syncing, Icon, MenuModel, ScheduleState,
 };
 
 const TRAY_ID: &str = "vaire";
@@ -37,7 +37,7 @@ pub struct Shared {
     bundled: PathBuf,
     /// Set when Sync now found a run already going; cleared by `keep_already_syncing`.
     already_syncing: Mutex<Option<AlreadySyncing>>,
-    mismatch: Mutex<bool>,
+    schedule: Mutex<ScheduleState>,
 }
 
 struct AlreadySyncing {
@@ -73,7 +73,8 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Records what a status report says about the schedule.
 pub(crate) fn apply_report(shared: &Shared, report: &vaire::status::StatusReport) {
-    *shared.mismatch.lock().unwrap() = schedule_mismatch(
+    *shared.schedule.lock().unwrap() = report_schedule_state(
+        report.config_ok,
         report.schedule.as_ref().map(|s| s.program.as_path()),
         &shared.bundled,
     );
@@ -81,7 +82,7 @@ pub(crate) fn apply_report(shared: &Shared, report: &vaire::status::StatusReport
 
 /// Re-reads the installed schedule (after install, adopt, remove or an interval change) and
 /// refreshes the tray. Blocks while `vaire status` runs.
-pub(crate) fn recompute_mismatch(app: &AppHandle, shared: &Arc<Shared>) {
+pub(crate) fn recompute_schedule(app: &AppHandle, shared: &Arc<Shared>) {
     if let Ok(report) = shared.cli.status() {
         apply_report(shared, &report);
     }
@@ -276,7 +277,7 @@ fn shared_state() -> Shared {
         state_dir,
         bundled,
         already_syncing: Mutex::new(None),
-        mismatch: Mutex::new(false),
+        schedule: Mutex::new(ScheduleState::Unknown),
     }
 }
 
@@ -284,8 +285,8 @@ fn current_model(shared: &Shared) -> MenuModel {
     let now = chrono::Local::now().fixed_offset();
     let last = vaire::status::read_last_run(&shared.state_dir);
     let running = vaire::status::running_since(&shared.state_dir, now);
-    let mismatch = *shared.mismatch.lock().unwrap();
-    let model = menu_model(last.as_ref(), running, mismatch, now);
+    let schedule = *shared.schedule.lock().unwrap();
+    let model = menu_model(last.as_ref(), running, schedule, now);
     let mut already = shared.already_syncing.lock().unwrap();
     let keep = match already.as_mut() {
         Some(a) => keep_already_syncing(&mut a.seen_running, running.is_some(), a.since.elapsed()),
