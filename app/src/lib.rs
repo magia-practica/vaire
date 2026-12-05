@@ -179,6 +179,54 @@ fn ask_to_move(app: &AppHandle) {
     });
 }
 
+/// True when `gdbus call ... NameHasOwner` answered yes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn has_owner_reply(stdout: &str) -> bool {
+    stdout.trim() == "(true,)"
+}
+
+/// Linux: whether anything shows StatusNotifier tray icons (stock GNOME does not, without the
+/// AppIndicator extension, yet building the tray still succeeds). False when `gdbus` is missing.
+#[cfg(target_os = "linux")]
+fn tray_host_present() -> bool {
+    let mut cmd = std::process::Command::new("gdbus");
+    cmd.args([
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.DBus",
+        "--object-path",
+        "/org/freedesktop/DBus",
+        "--method",
+        "org.freedesktop.DBus.NameHasOwner",
+        "org.kde.StatusNotifierWatcher",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    cmd.output()
+        .is_ok_and(|o| o.status.success() && has_owner_reply(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// Linux: the tray was built, but nothing may draw it; then the status window is shown.
+/// Does nothing elsewhere.
+fn status_window_without_tray_host(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            if !tray_host_present() {
+                eprintln!("vaire-menubar: no tray host; showing the status window");
+                let h = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let _ = open_window(&h, "status", "Vairë", "status");
+                });
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
 /// The name of an error's variant, never its message (messages can carry content).
 fn error_kind(e: &dyn std::fmt::Debug) -> String {
     let text = format!("{e:?}");
@@ -245,6 +293,8 @@ pub fn run() {
                 // is the app's face instead. It polls, so it stays current without a tray.
                 eprintln!("vaire-menubar: no tray icon ({})", error_kind(&e));
                 let _ = open_window(app.app_handle(), "status", "Vairë", "status");
+            } else {
+                status_window_without_tray_host(app.app_handle());
             }
             // AppImage: refresh the program copy at every launch.
             if let Err(e) = ensure_appimage_program(&shared.bundled) {
@@ -595,6 +645,16 @@ mod tests {
         let moved = Path::new("/Applications/Vaire.app/Contents/MacOS/vaire-menubar");
         assert_eq!(launched_from_ephemeral(dmg), cfg!(target_os = "macos"));
         assert!(!launched_from_ephemeral(moved));
+    }
+
+    #[test]
+    fn name_has_owner_reply_parses() {
+        assert!(has_owner_reply("(true,)\n"));
+        assert!(!has_owner_reply("(false,)\n"));
+        assert!(!has_owner_reply(""));
+        assert!(!has_owner_reply(
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown"
+        ));
     }
 
     #[test]
