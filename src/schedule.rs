@@ -251,12 +251,24 @@ pub fn schtasks_xml(exe: &Path, config: Option<&Path>, interval_minutes: u32) ->
     )
 }
 
+pub const MOVE_TO_APPLICATIONS: &str = "Move Vairë to Applications, then open it again.";
+
+/// True for a macOS app run from somewhere that goes away: a mounted disk image (`/Volumes/`)
+/// or Gatekeeper's randomized read-only copy (App Translocation). A schedule must not point there.
+pub fn ephemeral_app_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with("/Volumes/") || s.contains("/AppTranslocation/")
+}
+
 /// The `vaire` executable inside the installed Vaire.app. EventKit calendar permission is
 /// granted to the signed bundle, so the schedule must run the bundle's binary.
 pub fn resolve_app_exe(current: &Path, home: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Result<PathBuf> {
     let comps: Vec<_> = current.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let in_bundle = comps.windows(3).any(|w| w[0].ends_with(".app") && w[1] == "Contents" && w[2] == "MacOS");
     if in_bundle {
+        if ephemeral_app_path(current) {
+            bail!(MOVE_TO_APPLICATIONS);
+        }
         return Ok(current.to_path_buf());
     }
     let mut candidates = vec![PathBuf::from("/Applications/Vaire.app/Contents/MacOS/vaire")];
@@ -752,6 +764,22 @@ mod tests {
         assert_eq!(resolve_app_exe(cur, Some(Path::new("/Users/k")), &both).unwrap(), sys);
         let only_user = |p: &Path| p == user;
         assert_eq!(resolve_app_exe(cur, Some(Path::new("/Users/k")), &only_user).unwrap(), user);
+    }
+
+    #[test]
+    fn app_exe_on_a_disk_image_or_translocated_is_refused() {
+        for cur in [
+            "/Volumes/Vaire/Vaire.app/Contents/MacOS/vaire",
+            "/private/var/folders/xy/T/AppTranslocation/0A1B/d/Vaire.app/Contents/MacOS/vaire",
+        ] {
+            assert!(ephemeral_app_path(Path::new(cur)), "{cur}");
+            let e = resolve_app_exe(Path::new(cur), Some(Path::new("/Users/k")), &|_| true).unwrap_err().to_string();
+            assert_eq!(e, MOVE_TO_APPLICATIONS);
+        }
+        assert_eq!(MOVE_TO_APPLICATIONS, "Move Vairë to Applications, then open it again.");
+        for cur in ["/Applications/Vaire.app/Contents/MacOS/vaire", "/Users/k/Volumes/Vaire.app/Contents/MacOS/vaire"] {
+            assert!(!ephemeral_app_path(Path::new(cur)), "{cur}");
+        }
     }
 
     #[test]

@@ -160,6 +160,25 @@ fn check_schedule_at_launch(app: &AppHandle, shared: &Arc<Shared>) {
     }
 }
 
+/// macOS: the app runs from a disk image or Gatekeeper's translocated copy, so a schedule or
+/// login item pointing at it would break once the image is ejected or the copy is gone.
+pub(crate) fn launched_from_ephemeral(exe: &std::path::Path) -> bool {
+    cfg!(target_os = "macos") && vaire::schedule::ephemeral_app_path(exe)
+}
+
+/// Says to move the app, then quits. Runs off the main thread (the dialog blocks).
+fn ask_to_move(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        app.dialog()
+            .message(vaire::schedule::MOVE_TO_APPLICATIONS)
+            .title("Vairë")
+            .kind(MessageDialogKind::Warning)
+            .blocking_show();
+        app.exit(0);
+    });
+}
+
 /// The name of an error's variant, never its message (messages can carry content).
 fn error_kind(e: &dyn std::fmt::Debug) -> String {
     let text = format!("{e:?}");
@@ -216,6 +235,11 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let shared = Arc::new(shared_state());
             app.manage(shared.clone());
+            // Run from the disk image (or a translocated copy): nothing set up now would last.
+            if launched_from_ephemeral(&std::env::current_exe().unwrap_or_default()) {
+                ask_to_move(app.app_handle());
+                return Ok(());
+            }
             if let Err(e) = build_tray(app.app_handle(), &shared) {
                 // No tray (e.g. GNOME without the AppIndicator extension): the status window
                 // is the app's face instead. It polls, so it stays current without a tray.
@@ -525,6 +549,7 @@ pub(crate) fn open_notes_folder(app: &AppHandle, shared: &Arc<Shared>) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn override_needs_a_value() {
@@ -562,6 +587,14 @@ mod tests {
             schedule_prompt_program(Some(&older), &bundled, &state),
             Some(older)
         );
+    }
+
+    #[test]
+    fn ephemeral_launch_is_a_macos_disk_image_or_translocated_copy() {
+        let dmg = Path::new("/Volumes/Vaire/Vaire.app/Contents/MacOS/vaire-menubar");
+        let moved = Path::new("/Applications/Vaire.app/Contents/MacOS/vaire-menubar");
+        assert_eq!(launched_from_ephemeral(dmg), cfg!(target_os = "macos"));
+        assert!(!launched_from_ephemeral(moved));
     }
 
     #[test]

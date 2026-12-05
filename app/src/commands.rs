@@ -439,6 +439,9 @@ pub async fn remove_schedule(app: AppHandle, shared: Sh<'_>) -> Result<CliOutput
 #[tauri::command]
 pub async fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     blocking(move || {
+        if on && crate::launched_from_ephemeral(&std::env::current_exe()?) {
+            return Err(anyhow!(vaire::schedule::MOVE_TO_APPLICATIONS));
+        }
         let launch = app.autolaunch();
         let r = if on {
             launch.enable()
