@@ -208,7 +208,7 @@ jobs:
               # The CLI beside the app, as the program the schedule and the app run.
               listing="$(dpkg-deb -c "$out/vaire_${version}_amd64.deb")"
               for bin in vaire vaire-menubar; do
-                grep -Eq " \./usr/bin/$bin\$" <<<"$listing" || {
+                grep -Eq " (\./)?usr/bin/$bin\$" <<<"$listing" || {
                   echo "::error::the .deb does not install /usr/bin/$bin"
                   grep -E 'usr/bin' <<<"$listing" || echo "(no usr/bin entries)"
                   exit 1
