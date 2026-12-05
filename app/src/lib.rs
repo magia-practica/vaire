@@ -243,8 +243,22 @@ pub const TRAY_ICON_SYNCING: tauri::image::Image<'static> =
 pub const TRAY_ICON_WARNING: tauri::image::Image<'static> =
     tauri::include_image!("icons/tray-warning@2x.png");
 
+/// Shows the Status window: a second launch, or reopening the app from Finder or the Dock.
+fn show_status(app: &AppHandle) {
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = open_window(&h, "status", "Vairë", "status");
+    });
+}
+
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Registered first, so a second copy hands over before anything else starts.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_status(app)
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -314,13 +328,13 @@ pub fn run() {
         // A tray-only app: closing every window must not quit it.
         .build(tauri::generate_context!())
         .expect("error while building the Vairë menu app")
-        .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested {
+        .run(|_app, event| match event {
+            tauri::RunEvent::ExitRequested {
                 code: None, api, ..
-            } = event
-            {
-                api.prevent_exit();
-            }
+            } => api.prevent_exit(),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => show_status(_app),
+            _ => {}
         });
 }
 
