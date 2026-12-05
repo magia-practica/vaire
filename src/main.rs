@@ -14,8 +14,37 @@ const USAGE: &str = "usage:
   vaire install-schedule [--config PATH] [--uninstall]
   vaire --version";
 
+/// True when this process is the only one attached to its console, as when Task Scheduler
+/// starts it: the console was made for it alone. 0 means no console (or the call failed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn owns_console_alone(console_processes: u32) -> bool {
+    console_processes == 1
+}
+
+/// Windows: a scheduled run gets a console window of its own; drop it at once so it does not
+/// sit on screen for the whole run. Run from a terminal, the console is shared and kept.
+/// Output after this goes nowhere: Rust's standard streams treat the invalid handle as success.
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut ids = [0u32; 4];
+    // SAFETY: the buffer is valid for `ids.len()` entries; both calls take no other pointers.
+    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    if owns_console_alone(count) {
+        unsafe {
+            FreeConsole();
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(windows)]
+    hide_own_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
@@ -350,4 +379,18 @@ fn auth_anthropic(remove: bool) -> anyhow::Result<()> {
     vaire::auth::anthropic::store_key(&raw)?;
     println!("stored");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_is_freed_only_when_this_process_is_alone_on_it() {
+        // Task Scheduler: a console made for this process alone.
+        assert!(owns_console_alone(1));
+        // A terminal (the shell shares the console), or no console at all.
+        assert!(!owns_console_alone(2));
+        assert!(!owns_console_alone(0));
+    }
 }
