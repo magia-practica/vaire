@@ -174,7 +174,7 @@ jobs:
           fi
           case "$TARGET" in *windows*) bundles=msi ;; *) bundles=deb,appimage ;; esac
           scripts/stage-sidecar.sh "$TARGET"
-          (cd app && cargo tauri build --target "$TARGET" --bundles "$bundles" \
+          (cd app && cargo tauri build --verbose --target "$TARGET" --bundles "$bundles" \
             --config "{\"version\":\"$version\"}" -- --locked)
           b="target/$TARGET/release/bundle"
           out=dist/installers
