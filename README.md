@@ -84,7 +84,7 @@ If you don't want an installer, these steps build the command-line program on yo
 3. Install Vairë.
 
    ```powershell
-   cargo install --git https://github.com/magia-practica/vaire --locked
+   cargo install --git https://github.com/magia-practica/vaire --locked vaire
    ```
 
 4. Check that it worked.
@@ -97,10 +97,10 @@ If you don't want an installer, these steps build the command-line program on yo
 
 The program is now at `%USERPROFILE%\.cargo\bin\vaire.exe`. The schedule runs it from there.
 
-To update later, run the same `cargo install` line again with `--force` on the end, then run `vaire install-schedule` so the schedule points at the new copy.
+To update later, run the same `cargo install` line again with `--force` added, then run `vaire install-schedule` so the schedule points at the new copy.
 
 ```powershell
-cargo install --git https://github.com/magia-practica/vaire --locked --force
+cargo install --git https://github.com/magia-practica/vaire --locked --force vaire
 vaire install-schedule
 ```
 
@@ -127,7 +127,7 @@ vaire install-schedule
 3. Install Vairë.
 
    ```bash
-   cargo install --git https://github.com/magia-practica/vaire --locked
+   cargo install --git https://github.com/magia-practica/vaire --locked vaire
    ```
 
 4. Check that it worked.
@@ -138,10 +138,10 @@ vaire install-schedule
 
 The program is now at `~/.cargo/bin/vaire`, and the schedule runs it from there.
 
-To update later, run the same `cargo install` line again with `--force` on the end, then run `vaire install-schedule` so the schedule points at the new copy.
+To update later, run the same `cargo install` line again with `--force` added, then run `vaire install-schedule` so the schedule points at the new copy.
 
 ```bash
-cargo install --git https://github.com/magia-practica/vaire --locked --force
+cargo install --git https://github.com/magia-practica/vaire --locked --force vaire
 vaire install-schedule
 ```
 
