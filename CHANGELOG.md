@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/magia-practica/vaire/compare/v0.1.0...v0.2.0) (2026-12-05)
+
+
+### Features
+
+* menu-bar app and Windows and Linux installers ([#8](https://github.com/magia-practica/vaire/issues/8)) ([2958d2f](https://github.com/magia-practica/vaire/commit/2958d2f7d4bc75d9b405b9e536ff754715342bd7))
+
 ## [0.1.0](https://github.com/magia-practica/vaire/compare/v0.1.0...v0.1.0) (2026-12-03)
 
 

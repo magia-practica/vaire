@@ -6,7 +6,7 @@ resolver = "2"
 
 [package]
 name = "vaire"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # The highest rust-version among the locked dependencies (uuid, aes: 1.89); our own code needs
 # 1.82 (`Option::is_none_or`) and 1.80 (`LazyLock`).
