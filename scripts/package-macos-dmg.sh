@@ -50,8 +50,10 @@ submit() {
   fi
 }
 
-# Apple publishes the ticket a little after notarytool reports Accepted, and
-# stapling before then fails with error 73. Retry three times, 30s apart.
+# Retry briefly in case the ticket lookup is slow to see a fresh notarization.
+# Error 73 with "Could not remove existing ticket" is different: something ran a
+# binary inside the bundle after its cdhash was notarized, and macOS now
+# protects the bundle (App Management). Staple before running anything in it.
 staple() {
   local i
   for i in 1 2 3; do
