@@ -51,15 +51,17 @@ submit() {
 }
 
 # Apple publishes the ticket a little after notarytool reports Accepted, and
-# stapling before then fails with error 73. Retry for up to five minutes.
+# stapling before then fails with error 73. Retry three times, 30s apart.
 staple() {
   local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    xcrun stapler staple "$1" && return 0
+  for i in 1 2 3; do
+    # -v prints why it failed: the ticket lookup's answer or the file it could not write.
+    xcrun stapler staple -v "$1" && return 0
+    if [ "$i" = 1 ]; then ls -lde@ "$1" "$1/Contents" "$1/Contents/"* || true; fi
     echo "stapling $(basename "$1") failed (attempt $i); retrying in 30s"
     sleep 30
   done
-  echo "::error::could not staple $(basename "$1") after 10 attempts"
+  echo "::error::could not staple $(basename "$1") after 3 attempts"
   return 1
 }
 
