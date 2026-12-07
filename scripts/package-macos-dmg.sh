@@ -50,29 +50,15 @@ submit() {
   fi
 }
 
-# Retry briefly in case the ticket lookup is slow to see a fresh notarization.
-# Error 73 with "Could not remove existing ticket" is different: something ran a
-# binary inside the bundle after its cdhash was notarized, and macOS now
-# protects the bundle (App Management). Staple before running anything in it.
-staple() {
-  local i
-  for i in 1 2 3; do
-    # -v prints why it failed: the ticket lookup's answer or the file it could not write.
-    xcrun stapler staple -v "$1" && return 0
-    if [ "$i" = 1 ]; then ls -lde@ "$1" "$1/Contents" "$1/Contents/"* || true; fi
-    echo "stapling $(basename "$1") failed (attempt $i); retrying in 30s"
-    sleep 30
-  done
-  echo "::error::could not staple $(basename "$1") after 3 attempts"
-  return 1
-}
-
 if [ "$notarize" = 1 ]; then
   zip="$root/target/Vaire-app.zip"
   rm -f "$zip"
   ditto -c -k --keepParent "$app" "$zip"
   submit "$zip"
-  staple "$app"
+  # Staple before anything runs a binary inside the bundle. Builds are reproducible,
+  # so a rebuilt release has an already-notarized cdhash, and once it has run macOS
+  # protects the bundle (App Management): stapler then fails with error 73.
+  xcrun stapler staple "$app"
   rm -f "$zip" "$zip.notary.json"
 fi
 
@@ -92,7 +78,7 @@ fi
 if [ "$notarize" = 1 ]; then
   submit "$dmg"
   rm -f "$dmg.notary.json"
-  staple "$dmg"
+  xcrun stapler staple "$dmg"
   xcrun stapler validate "$dmg"
   spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
   spctl --assess --type execute --verbose=2 "$app"
