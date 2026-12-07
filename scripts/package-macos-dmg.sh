@@ -10,12 +10,14 @@
 #   VAIRE_VERSION       Version for the file name (default: from Cargo.toml).
 #   VAIRE_SIGN_ID       Identity to sign the dmg with (needed for notarization).
 #   VAIRE_KEYCHAIN      Optional keychain holding that identity.
+#   VAIRE_ROOT          Checkout holding target/ and Cargo.toml (default: this
+#                       script's repo). CI runs this copy against an older tag.
 #   APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID
 #                       Notary credentials (an app-specific password, not the account
 #                       password). All three set: notarize. None set: skip it.
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="${VAIRE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$root"
 
 app="$root/target/Vaire.app"
@@ -48,12 +50,25 @@ submit() {
   fi
 }
 
+# Apple publishes the ticket a little after notarytool reports Accepted, and
+# stapling before then fails with error 73. Retry for up to five minutes.
+staple() {
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    xcrun stapler staple "$1" && return 0
+    echo "stapling $(basename "$1") failed (attempt $i); retrying in 30s"
+    sleep 30
+  done
+  echo "::error::could not staple $(basename "$1") after 10 attempts"
+  return 1
+}
+
 if [ "$notarize" = 1 ]; then
   zip="$root/target/Vaire-app.zip"
   rm -f "$zip"
   ditto -c -k --keepParent "$app" "$zip"
   submit "$zip"
-  xcrun stapler staple "$app"
+  staple "$app"
   rm -f "$zip" "$zip.notary.json"
 fi
 
@@ -73,7 +88,7 @@ fi
 if [ "$notarize" = 1 ]; then
   submit "$dmg"
   rm -f "$dmg.notary.json"
-  xcrun stapler staple "$dmg"
+  staple "$dmg"
   xcrun stapler validate "$dmg"
   spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
   spctl --assess --type execute --verbose=2 "$app"
