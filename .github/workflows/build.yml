@@ -293,7 +293,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .ci-files
-          sparse-checkout: macos/DeveloperIDG2CA.cer
+          sparse-checkout: |
+            macos/DeveloperIDG2CA.cer
+            scripts/package-macos-dmg.sh
           sparse-checkout-cone-mode: false
 
       # Use rustup's own cargo and rustc, even if a Homebrew Rust is earlier on
@@ -408,7 +410,8 @@ jobs:
             exit 1
           fi
           if [ -n "$TAG" ]; then export VAIRE_VERSION="$TAG"; fi
-          scripts/package-macos-dmg.sh
+          # The workflow's own copy, so packaging fixes apply when rebuilding an older tag.
+          VAIRE_ROOT="$PWD" .ci-files/scripts/package-macos-dmg.sh
           cd target
           dmg="$(ls Vaire-*.dmg)"
           shasum -a 256 "$dmg" > "$dmg.sha256"
