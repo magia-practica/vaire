@@ -2,7 +2,7 @@
 
 Vairë turns scattered meeting notes into one file per meeting. It collects what your note-taking tools captured, matches each set of notes to the meeting on your calendar, and writes a single tidy markdown file into a folder you choose, with the action items, decisions and deadlines at the top.
 
-It runs on your own computer, on macOS, Windows and Linux.
+It runs on your own computer, on macOS, Windows and Linux. This page is also on the web at [magia-practica.github.io/vaire](https://magia-practica.github.io/vaire/).
 
 ```mermaid
 flowchart LR
