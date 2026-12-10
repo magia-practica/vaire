@@ -4,6 +4,8 @@ Vairë gathers the notes from your meetings and writes one tidy file per meeting
 
 It works on macOS, Windows and Linux. A small menu-bar app sets it up and shows the state of the last sync. A schedule built into your system runs the sync in the background, once an hour by default, whether or not the menu-bar app is open. You can also skip the app and use the [command line](#command-line).
 
+New to Vairë? [What is Vairë?](docs/what-is-vaire.md) explains what it does and what a meeting file looks like, in a few minutes.
+
 ## Install
 
 Download the installer for your system from the [Releases page](https://github.com/magia-practica/vaire/releases). Each file has a `.sha256` file beside it.
