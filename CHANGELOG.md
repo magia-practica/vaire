@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/magia-practica/vaire/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* **site:** add app icon, favicon and og:image ([#19](https://github.com/magia-practica/vaire/issues/19)) ([9a3c6a5](https://github.com/magia-practica/vaire/commit/9a3c6a5fb458f9a9739c09a0dca907a2fd8470b1)), closes [#18](https://github.com/magia-practica/vaire/issues/18)
+
 ## [0.2.0](https://github.com/magia-practica/vaire/compare/v0.1.0...v0.2.0) (2026-12-05)
 
 
